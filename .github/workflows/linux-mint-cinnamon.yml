@@ -1,196 +1,74 @@
-
-name: Linux Mint Cinnamon RDP
-
+name: RDP Linux Mint Cinnamon
 on:
   workflow_dispatch:
 
 jobs:
   secure-rdp:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 360
-
     steps:
-
-      # INSTALL CINNAMON DESKTOP AND XRDP
-      - name: Install Cinnamon Desktop and XRDP
+      - name: Install Cinnamon Desktop and xrdp
         run: |
-          set -e
-
           sudo apt-get update
-
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            cinnamon-desktop-environment \
-            xrdp \
-            xorgxrdp \
-            dbus-x11 \
-            netcat-openbsd \
-            x11-xserver-utils
+            cinnamon-desktop-environment xrdp dbus-x11 xorgxrdp curl
 
-          sudo adduser xrdp ssl-cert
-
-          echo "Cinnamon and XRDP installed successfully"
-
-      # GENERATE AUTOMATIC PASSWORD
-      - name: Generate RDP Password
+      - name: Create RDP User with Secure Password
         run: |
-          set -e
+          PASSWORD=$(tr -dc 'A-Za-z0-9!@#$%^&*' < /dev/urandom | head -c 16)
+          sudo useradd -m -s /bin/bash rdpuser
+          echo "rdpuser:${PASSWORD}" | sudo chpasswd
+          sudo usermod -aG sudo,ssl-cert rdpuser
+          echo "cinnamon-session" | sudo tee /home/rdpuser/.xsession > /dev/null
+          sudo chown rdpuser:rdpuser /home/rdpuser/.xsession
+          echo "RDP_CREDS=User: rdpuser | Password: ${PASSWORD}" >> "$GITHUB_ENV"
+          id rdpuser
 
-          PASSWORD=$(python3 -c '
-          import secrets
-          import string
-
-          upper = string.ascii_uppercase
-          lower = string.ascii_lowercase
-          numbers = string.digits
-          special = "!@#$%^&*()-_=+[]{}.,?"
-
-          chars = (
-              [secrets.choice(upper) for _ in range(6)] +
-              [secrets.choice(lower) for _ in range(6)] +
-              [secrets.choice(numbers) for _ in range(6)] +
-              [secrets.choice(special) for _ in range(6)]
-          )
-
-          secrets.SystemRandom().shuffle(chars)
-          print("".join(chars))
-          ')
-
-          echo "RDP_PASSWORD=$PASSWORD" >> "$GITHUB_ENV"
-
-          echo "RDP password generated successfully"
-
-      # CREATE RDP USER
-      - name: Create RDP User
+      - name: Configure xrdp for Cinnamon
         run: |
-          set -e
-
-          if [ -z "$RDP_PASSWORD" ]; then
-            echo "Password generation failed"
-            exit 1
-          fi
-
-          sudo useradd -m -s /bin/bash rdp
-
-          printf '%s:%s\n' "rdp" "$RDP_PASSWORD" | sudo chpasswd
-
-          sudo tee /home/rdp/.xsession > /dev/null <<'EOF'
-          #!/bin/sh
-          export XDG_SESSION_TYPE=x11
-          export XDG_CURRENT_DESKTOP=X-Cinnamon
-          export DESKTOP_SESSION=cinnamon
-          exec dbus-run-session -- cinnamon-session-cinnamon
-          EOF
-
-          sudo chown rdp:rdp /home/rdp/.xsession
-          sudo chmod 644 /home/rdp/.xsession
-
-          echo "RDP user created successfully"
-
-      # INSTALL TAILSCALE
-      - name: Install Tailscale
-        run: |
-          set -e
-
-          curl -fsSL https://tailscale.com/install.sh | sh
-
-          echo "Tailscale installed successfully"
-
-      # CONNECT TO TAILSCALE
-      - name: Establish Tailscale Connection
-        env:
-          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
-        run: |
-          set -e
-
-          if [ -z "$TAILSCALE_AUTH_KEY" ]; then
-            echo "TAILSCALE_AUTH_KEY secret is missing"
-            exit 1
-          fi
-
-          sudo tailscale up \
-            --authkey="$TAILSCALE_AUTH_KEY" \
-            --hostname="gh-cinnamon-${GITHUB_RUN_ID}"
-
-          TS_IP=""
-
-          for i in $(seq 1 20); do
-            TS_IP=$(sudo tailscale ip -4 | head -n 1)
-
-            if [ -n "$TS_IP" ]; then
-              break
-            fi
-
-            sleep 5
-          done
-
-          if [ -z "$TS_IP" ]; then
-            echo "Tailscale IP not assigned"
-            exit 1
-          fi
-
-          echo "TAILSCALE_IP=$TS_IP" >> "$GITHUB_ENV"
-
-          echo "Tailscale connection established"
-
-      # START XRDP
-      - name: Start Cinnamon RDP
-        run: |
-          set -e
-
-          if ! command -v cinnamon-session-cinnamon; then
-            echo "Cinnamon session command not found"
-            exit 1
-          fi
-
+          sudo sed -i 's/^test -x \/etc\/X11\/Xsession/#test -x \/etc\/X11\/Xsession/' /etc/xrdp/startwm.sh
+          sudo sed -i 's/^exec \/bin\/sh \/etc\/X11\/Xsession/#exec \/bin\/sh \/etc\/X11\/Xsession/' /etc/xrdp/startwm.sh
+          echo "exec cinnamon-session" | sudo tee -a /etc/xrdp/startwm.sh > /dev/null
           sudo systemctl enable xrdp
           sudo systemctl restart xrdp
 
-          sleep 5
+      - name: Install Tailscale
+        run: |
+          curl -fsSL https://tailscale.com/install.sh | sh
 
-          if ! sudo systemctl is-active --quiet xrdp; then
-            sudo journalctl -u xrdp --no-pager
+      - name: Establish Tailscale Connection
+        run: |
+          sudo tailscale up --authkey="${{ secrets.TAILSCALE_AUTH_KEY }}" --hostname="gh-runner-${GITHUB_RUN_ID}"
+          TS_IP=""
+          for i in $(seq 1 10); do
+            TS_IP=$(tailscale ip -4 | head -n 1 || true)
+            if [ -n "$TS_IP" ]; then
+              break
+            fi
+            sleep 5
+          done
+          if [ -z "$TS_IP" ]; then
+            echo "Tailscale IP not assigned. Exiting." >&2
             exit 1
           fi
+          echo "TAILSCALE_IP=${TS_IP}" >> "$GITHUB_ENV"
 
-          if ! nc -z 127.0.0.1 3389; then
-            echo "XRDP port 3389 unavailable"
-            exit 1
-          fi
-
-          echo "Cinnamon RDP started successfully"
-
-      # VERIFY CONNECTION
       - name: Verify RDP Accessibility
         run: |
-          set -e
+          echo "Tailscale IP: ${TAILSCALE_IP}"
+          timeout 10 bash -c "until nc -z '${TAILSCALE_IP}' 3389; do sleep 1; done"
+          echo "TCP connectivity on port 3389 successful!"
 
-          echo "Tailscale IP: $TAILSCALE_IP"
-
-          if ! ip -4 addr show tailscale0 | grep -q "$TAILSCALE_IP"; then
-            echo "Tailscale interface verification failed"
-            exit 1
-          fi
-
-          echo "Tailscale interface verified"
-          echo "XRDP is listening on port 3389"
-
-      # DISPLAY RDP CREDENTIALS
-      - name: Display RDP Credentials
-        run: |
-          echo "================================"
-          echo "      CINNAMON LINUX RDP"
-          echo "================================"
-          echo "Address: $TAILSCALE_IP"
-          echo "Username: rdp"
-          echo "Password: $RDP_PASSWORD"
-          echo "Port: 3389"
-          echo "================================"
-
-      # KEEP RUNNER ACTIVE
       - name: Maintain Connection
         run: |
+          echo ""
+          echo "=== RDP ACCESS ==="
+          echo "Address: ${TAILSCALE_IP}"
+          echo "${RDP_CREDS}"
+          echo "=================="
+          echo ""
           while true; do
-            echo "[$(date)] Cinnamon RDP Active"
+            echo "[$(date -u)] RDP Active - Cancel the workflow to terminate"
             sleep 300
           done
           
