@@ -1,46 +1,71 @@
-name: RDP Ubuntu Desktop
+
+name: RDP Ubuntu Cinnamon Desktop
+
 on:
   workflow_dispatch:
 
 jobs:
   secure-rdp:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 360
+
     steps:
-      - name: Install Ubuntu GNOME Desktop and xrdp
+      - name: Install Cinnamon Desktop and XRDP
         run: |
           sudo apt-get update
+
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            ubuntu-desktop-minimal xrdp dbus-x11 xorgxrdp curl
+            cinnamon-desktop-environment \
+            cinnamon-session \
+            xrdp \
+            xorgxrdp \
+            dbus-x11 \
+            dbus-daemon \
+            x11-xserver-utils \
+            netcat-openbsd \
+            curl
 
       - name: Create RDP User with Secure Password
         run: |
           PASSWORD=$(tr -dc 'A-Za-z0-9!@#$%^&*' < /dev/urandom | head -c 16)
+
           sudo useradd -m -s /bin/bash rdpuser
           echo "rdpuser:${PASSWORD}" | sudo chpasswd
           sudo usermod -aG sudo,ssl-cert rdpuser
+
           cat << 'EOF' | sudo tee /home/rdpuser/.xsession > /dev/null
-          export GNOME_SHELL_SESSION_MODE=ubuntu
-          export XDG_CURRENT_DESKTOP=ubuntu:GNOME
-          export XDG_CONFIG_DIRS=/etc/xdg/xdg-ubuntu:/etc/xdg
-          exec gnome-session
+          #!/bin/sh
+
+          export XDG_SESSION_TYPE=x11
+          export XDG_SESSION_DESKTOP=cinnamon
+          export XDG_CURRENT_DESKTOP=X-Cinnamon
+          export DESKTOP_SESSION=cinnamon
+
+          exec dbus-run-session -- cinnamon-session
           EOF
+
           sudo chown rdpuser:rdpuser /home/rdpuser/.xsession
+          sudo chmod +x /home/rdpuser/.xsession
+
           echo "RDP_CREDS=User: rdpuser | Password: ${PASSWORD}" >> "$GITHUB_ENV"
+
           id rdpuser
 
-      - name: Configure xrdp for Ubuntu GNOME
+      - name: Configure XRDP
         run: |
-          sudo sed -i 's/^test -x \/etc\/X11\/Xsession/#test -x \/etc\/X11\/Xsession/' /etc/xrdp/startwm.sh
-          sudo sed -i 's/^exec \/bin\/sh \/etc\/X11\/Xsession/#exec \/bin\/sh \/etc\/X11\/Xsession/' /etc/xrdp/startwm.sh
-          cat << 'EOF' | sudo tee -a /etc/xrdp/startwm.sh > /dev/null
-          export GNOME_SHELL_SESSION_MODE=ubuntu
-          export XDG_CURRENT_DESKTOP=ubuntu:GNOME
-          export XDG_CONFIG_DIRS=/etc/xdg/xdg-ubuntu:/etc/xdg
-          exec gnome-session
-          EOF
+          sudo adduser xrdp ssl-cert || true
+
           sudo systemctl enable xrdp
           sudo systemctl restart xrdp
+
+          sleep 5
+
+          sudo systemctl status xrdp --no-pager
+
+          if ! sudo ss -ltnp | grep -q ':3389'; then
+            echo "XRDP failed to listen on port 3389"
+            exit 1
+          fi
 
       - name: Install Tailscale
         run: |
@@ -48,36 +73,70 @@ jobs:
 
       - name: Establish Tailscale Connection
         run: |
-          sudo tailscale up --authkey="${{ secrets.TAILSCALE_AUTH_KEY }}" --hostname="gh-runner-${GITHUB_RUN_ID}"
+          sudo tailscale up \
+            --authkey="${{ secrets.TAILSCALE_AUTH_KEY }}" \
+            --hostname="gh-runner-${GITHUB_RUN_ID}"
+
           TS_IP=""
-          for i in $(seq 1 10); do
+
+          for i in $(seq 1 20); do
             TS_IP=$(tailscale ip -4 | head -n 1 || true)
+
             if [ -n "$TS_IP" ]; then
               break
             fi
+
             sleep 5
           done
+
           if [ -z "$TS_IP" ]; then
-            echo "Tailscale IP not assigned. Exiting." >&2
+            echo "Tailscale IP not assigned."
             exit 1
           fi
+
           echo "TAILSCALE_IP=${TS_IP}" >> "$GITHUB_ENV"
 
       - name: Verify RDP Accessibility
         run: |
-          echo "Tailscale IP: ${TAILSCALE_IP}"
-          timeout 10 bash -c "until nc -z '${TAILSCALE_IP}' 3389; do sleep 1; done"
-          echo "TCP connectivity on port 3389 successful!"
+          echo "Checking local XRDP..."
+
+          timeout 20 bash -c \
+            'until nc -z 127.0.0.1 3389; do sleep 1; done'
+
+          echo "Checking Tailscale IP..."
+
+          timeout 20 bash -c \
+            "until nc -z '${TAILSCALE_IP}' 3389; do sleep 1; done"
+
+          echo "RDP connection is ready!"
 
       - name: Maintain Connection
         run: |
           echo ""
-          echo "=== RDP ACCESS ==="
+          echo "================================"
+          echo "       RDP ACCESS DETAILS"
+          echo "================================"
           echo "Address: ${TAILSCALE_IP}"
           echo "${RDP_CREDS}"
-          echo "=================="
+          echo "Port: 3389"
+          echo "Desktop: Cinnamon"
+          echo "System: Ubuntu 26.04 LTS"
+          echo "================================"
           echo ""
+
           while true; do
-            echo "[$(date -u)] RDP Active - Cancel the workflow to terminate"
+            echo "[$(date -u)] RDP Active"
             sleep 300
           done
+
+      - name: Collect XRDP Diagnostics
+        if: always()
+        run: |
+          echo "===== XRDP SERVICE ====="
+          sudo journalctl -u xrdp -n 80 --no-pager || true
+
+          echo "===== XRDP SESMAN ====="
+          sudo journalctl -u xrdp-sesman -n 80 --no-pager || true
+
+          echo "===== CINNAMON SESSION ====="
+          sudo tail -n 100 /home/rdpuser/.xsession-errors 2>/dev/null || true
