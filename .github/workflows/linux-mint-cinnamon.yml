@@ -10,15 +10,27 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Install Cinnamon Desktop and XRDP
+      - name: Install Cinnamon and XRDP
         run: |
           sudo apt-get update
 
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            cinnamon-desktop-environment \
+            software-properties-common
+
+          sudo add-apt-repository -y universe
+          sudo apt-get update
+
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            cinnamon \
             cinnamon-session \
+            cinnamon-settings-daemon \
+            cinnamon-control-center \
+            nemo \
+            muffin \
+            gnome-terminal \
             xrdp \
             xorgxrdp \
+            xserver-xorg-core \
             dbus-x11 \
             dbus-daemon \
             x11-xserver-utils \
@@ -36,6 +48,9 @@ jobs:
           cat << 'EOF' | sudo tee /home/rdpuser/.xsession > /dev/null
           #!/bin/sh
 
+          unset DBUS_SESSION_BUS_ADDRESS
+          unset SESSION_MANAGER
+
           export XDG_SESSION_TYPE=x11
           export XDG_SESSION_DESKTOP=cinnamon
           export XDG_CURRENT_DESKTOP=X-Cinnamon
@@ -49,7 +64,15 @@ jobs:
 
           echo "RDP_CREDS=User: rdpuser | Password: ${PASSWORD}" >> "$GITHUB_ENV"
 
-          id rdpuser
+      - name: Verify Cinnamon Installation
+        run: |
+          command -v cinnamon
+          command -v cinnamon-session
+          command -v nemo
+          command -v muffin
+          command -v dbus-run-session
+
+          echo "Cinnamon components installed successfully."
 
       - name: Configure XRDP
         run: |
@@ -61,11 +84,9 @@ jobs:
           sleep 5
 
           sudo systemctl status xrdp --no-pager
+          sudo systemctl status xrdp-sesman --no-pager
 
-          if ! sudo ss -ltnp | grep -q ':3389'; then
-            echo "XRDP failed to listen on port 3389"
-            exit 1
-          fi
+          sudo ss -ltnp | grep ':3389'
 
       - name: Install Tailscale
         run: |
@@ -96,47 +117,46 @@ jobs:
 
           echo "TAILSCALE_IP=${TS_IP}" >> "$GITHUB_ENV"
 
-      - name: Verify RDP Accessibility
+      - name: Verify RDP Connectivity
         run: |
           echo "Checking local XRDP..."
 
           timeout 20 bash -c \
             'until nc -z 127.0.0.1 3389; do sleep 1; done'
 
-          echo "Checking Tailscale IP..."
+          echo "Checking Tailscale..."
 
           timeout 20 bash -c \
             "until nc -z '${TAILSCALE_IP}' 3389; do sleep 1; done"
 
-          echo "RDP connection is ready!"
+          echo "RDP is ready!"
 
       - name: Maintain Connection
         run: |
           echo ""
           echo "================================"
-          echo "       RDP ACCESS DETAILS"
+          echo "         RDP ACCESS"
           echo "================================"
           echo "Address: ${TAILSCALE_IP}"
           echo "${RDP_CREDS}"
           echo "Port: 3389"
           echo "Desktop: Cinnamon"
-          echo "System: Ubuntu 26.04 LTS"
+          echo "Ubuntu: 26.04 LTS"
           echo "================================"
-          echo ""
 
           while true; do
             echo "[$(date -u)] RDP Active"
             sleep 300
           done
 
-      - name: Collect XRDP Diagnostics
+      - name: Collect Diagnostics
         if: always()
         run: |
-          echo "===== XRDP SERVICE ====="
-          sudo journalctl -u xrdp -n 80 --no-pager || true
+          echo "===== XRDP ====="
+          sudo journalctl -u xrdp -n 100 --no-pager || true
 
           echo "===== XRDP SESMAN ====="
-          sudo journalctl -u xrdp-sesman -n 80 --no-pager || true
+          sudo journalctl -u xrdp-sesman -n 100 --no-pager || true
 
-          echo "===== CINNAMON SESSION ====="
-          sudo tail -n 100 /home/rdpuser/.xsession-errors 2>/dev/null || true
+          echo "===== USER SESSION ====="
+          sudo cat /home/rdpuser/.xsession-errors 2>/dev/null || true
