@@ -1,4 +1,4 @@
-name: RDP Linux Mint Cinnamon
+name: RDP Ubuntu Desktop
 on:
   workflow_dispatch:
 
@@ -7,11 +7,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
-      - name: Install Cinnamon Desktop and xrdp
+      - name: Install Ubuntu GNOME Desktop and xrdp
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            cinnamon-desktop-environment xrdp dbus-x11 xorgxrdp curl
+            ubuntu-desktop-minimal xrdp dbus-x11 xorgxrdp curl
 
       - name: Create RDP User with Secure Password
         run: |
@@ -19,16 +19,26 @@ jobs:
           sudo useradd -m -s /bin/bash rdpuser
           echo "rdpuser:${PASSWORD}" | sudo chpasswd
           sudo usermod -aG sudo,ssl-cert rdpuser
-          echo "cinnamon-session" | sudo tee /home/rdpuser/.xsession > /dev/null
+          cat << 'EOF' | sudo tee /home/rdpuser/.xsession > /dev/null
+          export GNOME_SHELL_SESSION_MODE=ubuntu
+          export XDG_CURRENT_DESKTOP=ubuntu:GNOME
+          export XDG_CONFIG_DIRS=/etc/xdg/xdg-ubuntu:/etc/xdg
+          exec gnome-session
+          EOF
           sudo chown rdpuser:rdpuser /home/rdpuser/.xsession
           echo "RDP_CREDS=User: rdpuser | Password: ${PASSWORD}" >> "$GITHUB_ENV"
           id rdpuser
 
-      - name: Configure xrdp for Cinnamon
+      - name: Configure xrdp for Ubuntu GNOME
         run: |
           sudo sed -i 's/^test -x \/etc\/X11\/Xsession/#test -x \/etc\/X11\/Xsession/' /etc/xrdp/startwm.sh
           sudo sed -i 's/^exec \/bin\/sh \/etc\/X11\/Xsession/#exec \/bin\/sh \/etc\/X11\/Xsession/' /etc/xrdp/startwm.sh
-          echo "exec cinnamon-session" | sudo tee -a /etc/xrdp/startwm.sh > /dev/null
+          cat << 'EOF' | sudo tee -a /etc/xrdp/startwm.sh > /dev/null
+          export GNOME_SHELL_SESSION_MODE=ubuntu
+          export XDG_CURRENT_DESKTOP=ubuntu:GNOME
+          export XDG_CONFIG_DIRS=/etc/xdg/xdg-ubuntu:/etc/xdg
+          exec gnome-session
+          EOF
           sudo systemctl enable xrdp
           sudo systemctl restart xrdp
 
@@ -71,4 +81,3 @@ jobs:
             echo "[$(date -u)] RDP Active - Cancel the workflow to terminate"
             sleep 300
           done
-          
