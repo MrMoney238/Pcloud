@@ -1,5 +1,5 @@
 
-name: RDP Ubuntu Cinnamon Desktop
+name: RDP Ubuntu Desktop
 
 on:
   workflow_dispatch:
@@ -10,30 +10,16 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Install Cinnamon and XRDP
+      - name: Install Ubuntu Desktop and XRDP
         run: |
           sudo apt-get update
 
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            software-properties-common
-
-          sudo add-apt-repository -y universe
-          sudo apt-get update
-
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            cinnamon \
-            cinnamon-session \
-            cinnamon-settings-daemon \
-            cinnamon-control-center \
-            nemo \
-            muffin \
-            gnome-terminal \
+            ubuntu-desktop-minimal \
+            gnome-session \
+            dbus-x11 \
             xrdp \
             xorgxrdp \
-            xserver-xorg-core \
-            dbus-x11 \
-            dbus-daemon \
-            x11-xserver-utils \
             netcat-openbsd \
             curl
 
@@ -42,8 +28,12 @@ jobs:
           PASSWORD=$(tr -dc 'A-Za-z0-9!@#$%^&*' < /dev/urandom | head -c 16)
 
           sudo useradd -m -s /bin/bash rdpuser
+
           echo "rdpuser:${PASSWORD}" | sudo chpasswd
+
           sudo usermod -aG sudo,ssl-cert rdpuser
+
+          sudo chage -E -1 rdpuser
 
           cat << 'EOF' | sudo tee /home/rdpuser/.xsession > /dev/null
           #!/bin/sh
@@ -51,28 +41,23 @@ jobs:
           unset DBUS_SESSION_BUS_ADDRESS
           unset SESSION_MANAGER
 
+          export GNOME_SHELL_SESSION_MODE=ubuntu
           export XDG_SESSION_TYPE=x11
-          export XDG_SESSION_DESKTOP=cinnamon
-          export XDG_CURRENT_DESKTOP=X-Cinnamon
-          export DESKTOP_SESSION=cinnamon
+          export XDG_SESSION_DESKTOP=ubuntu
+          export XDG_CURRENT_DESKTOP=ubuntu:GNOME
+          export DESKTOP_SESSION=ubuntu
+          export XDG_CONFIG_DIRS=/etc/xdg/xdg-ubuntu:/etc/xdg
 
-          exec dbus-run-session -- cinnamon-session
+          exec dbus-run-session -- gnome-session --session=ubuntu
           EOF
 
           sudo chown rdpuser:rdpuser /home/rdpuser/.xsession
           sudo chmod +x /home/rdpuser/.xsession
 
-          echo "RDP_CREDS=User: rdpuser | Password: ${PASSWORD}" >> "$GITHUB_ENV"
+          echo "RDP_CREDS=Username: rdpuser | Password: ${PASSWORD}" >> "$GITHUB_ENV"
 
-      - name: Verify Cinnamon Installation
-        run: |
-          command -v cinnamon
-          command -v cinnamon-session
-          command -v nemo
-          command -v muffin
-          command -v dbus-run-session
-
-          echo "Cinnamon components installed successfully."
+          echo "User created successfully:"
+          sudo passwd -S rdpuser
 
       - name: Configure XRDP
         run: |
@@ -117,35 +102,31 @@ jobs:
 
           echo "TAILSCALE_IP=${TS_IP}" >> "$GITHUB_ENV"
 
-      - name: Verify RDP Connectivity
+      - name: Verify RDP Accessibility
         run: |
-          echo "Checking local XRDP..."
-
           timeout 20 bash -c \
             'until nc -z 127.0.0.1 3389; do sleep 1; done'
-
-          echo "Checking Tailscale..."
 
           timeout 20 bash -c \
             "until nc -z '${TAILSCALE_IP}' 3389; do sleep 1; done"
 
-          echo "RDP is ready!"
+          echo "RDP connection ready!"
 
       - name: Maintain Connection
         run: |
           echo ""
           echo "================================"
-          echo "         RDP ACCESS"
+          echo "         UBUNTU RDP ACCESS"
           echo "================================"
           echo "Address: ${TAILSCALE_IP}"
           echo "${RDP_CREDS}"
           echo "Port: 3389"
-          echo "Desktop: Cinnamon"
-          echo "Ubuntu: 26.04 LTS"
+          echo "Desktop: Ubuntu GNOME"
+          echo "System: Ubuntu 26.04 LTS"
           echo "================================"
 
           while true; do
-            echo "[$(date -u)] RDP Active"
+            echo "[$(date -u)] Ubuntu RDP Active"
             sleep 300
           done
 
@@ -158,5 +139,5 @@ jobs:
           echo "===== XRDP SESMAN ====="
           sudo journalctl -u xrdp-sesman -n 100 --no-pager || true
 
-          echo "===== USER SESSION ====="
+          echo "===== GNOME SESSION ====="
           sudo cat /home/rdpuser/.xsession-errors 2>/dev/null || true
