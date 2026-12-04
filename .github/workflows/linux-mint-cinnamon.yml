@@ -1,86 +1,85 @@
 name: RDP
 on:
   workflow_dispatch:
-
 jobs:
   secure-rdp:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 3600
     steps:
       - name: Configure Core RDP Settings
         run: |
-          set -e
-          export DEBIAN_FRONTEND=noninteractive
-          sudo apt-get update
-          sudo apt-get install -y xfce4 xfce4-goodies xrdp dbus-x11 netcat-openbsd
-
-          echo "startxfce4" | sudo tee /etc/skel/.xsession
-          sudo sed -i 's/^new_cursors=true/new_cursors=false/' /etc/xrdp/xrdp.ini
-
-          sudo systemctl enable --now xrdp
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xfce4 xfce4-terminal xrdp dbus-x11
+          
+          # Risolve i permessi certificati che causano schermata nera su Ubuntu
+          sudo adduser xrdp ssl-cert
+          
+          # Configura l'avvio pulito della sessione grafica evitando conflitti D-Bus
+          sudo bash -c 'cat << "EOF" > /etc/xrdp/startwm.sh
+          #!/bin/sh
+          unset DBUS_SESSION_BUS_ADDRESS
+          unset XDG_RUNTIME_DIR
+          exec startxfce4
+          EOF'
+          sudo chmod +x /etc/xrdp/startwm.sh
+          
+          # Abilita la porta 3389 e riavvia il servizio XRDP
+          sudo ufw allow 3389/tcp || true
+          sudo systemctl enable xrdp
           sudo systemctl restart xrdp
 
       - name: Create RDP User with Secure Password
         run: |
-          set -e
-          RDP_USER="rdpuser"
-          RDP_PASS=$(tr -dc 'A-Za-z0-9!@#$%^&*' </dev/urandom | head -c 16)
-
-          sudo useradd -m -s /bin/bash "$RDP_USER"
-          echo "${RDP_USER}:${RDP_PASS}" | sudo chpasswd
-          sudo usermod -aG sudo "$RDP_USER"
-          echo "startxfce4" | sudo tee "/home/${RDP_USER}/.xsession"
-          sudo chown "${RDP_USER}:${RDP_USER}" "/home/${RDP_USER}/.xsession"
-
-          id "$RDP_USER" >/dev/null
-          echo "RDP_CREDS=User: ${RDP_USER} | Password: ${RDP_PASS}" >> "$GITHUB_ENV"
+          # Genera una password sicura di 16 caratteri (maiuscole, minuscole, numeri, simboli)
+          PASSWORD=$(python3 -c 'import secrets, string; chars = string.ascii_letters + string.digits + "!@#$%^&*"; print("".join(secrets.choice(chars) for _ in range(16)))')
+          
+          # Crea l'utente RDP e gli assegna i permessi di amministratore (sudo)
+          sudo useradd -m -s /bin/bash RDP
+          printf 'RDP:%s\n' "$PASSWORD" | sudo chpasswd
+          sudo usermod -aG sudo RDP
+          
+          # Imposta la sessione desktop direttamente nella home dell'utente RDP
+          echo "xfce4-session" | sudo tee /home/RDP/.xsession > /dev/null
+          sudo chown RDP:RDP /home/RDP/.xsession
+          
+          echo "RDP_CREDS=User: RDP | Password: $PASSWORD" >> $GITHUB_ENV
+          
+          if ! id "RDP" &>/dev/null; then
+            echo "User creation failed"
+            exit 1
+          fi
 
       - name: Install Tailscale
         run: |
-          set -e
           curl -fsSL https://tailscale.com/install.sh | sh
-          sudo systemctl enable --now tailscaled
 
       - name: Establish Tailscale Connection
         run: |
-          set -e
-          sudo tailscale up --authkey="${{ secrets.TAILSCALE_AUTH_KEY }}" --hostname="gh-runner-${GITHUB_RUN_ID}"
-
+          sudo tailscale up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$GITHUB_RUN_ID
+          
+          # Attende che Tailscale assegni un IPv4
           TS_IP=""
-          for i in $(seq 1 15); do
-            TS_IP=$(tailscale ip -4 | head -n 1 || true)
-            if [ -n "$TS_IP" ]; then
-              break
-            fi
-            sleep 3
+          RETRIES=0
+          while [ -z "$TS_IP" ] && [ $RETRIES -lt 10 ]; do
+            TS_IP=$(tailscale ip -4 2>/dev/null || true)
+            sleep 5
+            RETRIES=$((RETRIES+1))
           done
-
+          
           if [ -z "$TS_IP" ]; then
             echo "Tailscale IP not assigned. Exiting."
             exit 1
           fi
-
-          echo "TAILSCALE_IP=$TS_IP" >> "$GITHUB_ENV"
+          echo "TAILSCALE_IP=$TS_IP" >> $GITHUB_ENV
 
       - name: Verify RDP Accessibility
         run: |
-          set -e
           echo "Tailscale IP: $TAILSCALE_IP"
-
-          READY=0
-          for i in $(seq 1 15); do
-            if nc -z -w 3 127.0.0.1 3389 && nc -z -w 3 "$TAILSCALE_IP" 3389; then
-              READY=1
-              break
-            fi
-            sleep 2
-          done
-
-          if [ "$READY" -ne 1 ]; then
+          # Verifica che la porta 3389 (XRDP) risponda correttamente
+          if ! nc -zvw5 $TAILSCALE_IP 3389; then
             echo "TCP connection to RDP port 3389 failed"
             exit 1
           fi
-
           echo "TCP connectivity successful!"
 
       - name: Maintain Connection
@@ -91,7 +90,8 @@ jobs:
           echo "$RDP_CREDS"
           echo "=================="
           echo ""
+          
           while true; do
-            echo "[$(date -u '+%Y-%m-%d %H:%M:%S UTC')] RDP Active - Cancel the workflow to terminate"
+            echo "[$(date)] RDP Active - Cancel the workflow to terminate"
             sleep 300
           done
