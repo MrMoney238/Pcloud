@@ -9,18 +9,17 @@ jobs:
       - name: Configure Core RDP Settings
         run: |
           sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xfce4 xfce4-terminal xrdp dbus-x11
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xfce4 xfce4-terminal xrdp xorgxrdp dbus-x11 x11-xserver-utils
           
-          # Risolve i permessi certificati che causano schermata nera su Ubuntu
+          # Permette l'avvio del server grafico X anche senza monitor fisico
+          echo "allowed_users=anybody" | sudo tee /etc/X11/Xwrapper.config > /dev/null
+          echo "needs_root_rights=yes" | sudo tee -a /etc/X11/Xwrapper.config > /dev/null
+          
+          # Risolve i permessi certificati su Ubuntu
           sudo adduser xrdp ssl-cert
           
-          # Configura l'avvio pulito della sessione grafica evitando conflitti D-Bus
-          sudo bash -c 'cat << "EOF" > /etc/xrdp/startwm.sh
-          #!/bin/sh
-          unset DBUS_SESSION_BUS_ADDRESS
-          unset XDG_RUNTIME_DIR
-          exec startxfce4
-          EOF'
+          # Configura l'avvio pulito di XFCE senza problemi di indentazione
+          printf '#!/bin/sh\nunset DBUS_SESSION_BUS_ADDRESS\nunset XDG_RUNTIME_DIR\nexec startxfce4\n' | sudo tee /etc/xrdp/startwm.sh > /dev/null
           sudo chmod +x /etc/xrdp/startwm.sh
           
           # Abilita la porta 3389 e riavvia il servizio XRDP
@@ -30,15 +29,15 @@ jobs:
 
       - name: Create RDP User with Secure Password
         run: |
-          # Genera una password sicura di 16 caratteri (maiuscole, minuscole, numeri, simboli)
+          # Genera una password sicura di 16 caratteri
           PASSWORD=$(python3 -c 'import secrets, string; chars = string.ascii_letters + string.digits + "!@#$%^&*"; print("".join(secrets.choice(chars) for _ in range(16)))')
           
-          # Crea l'utente RDP e gli assegna i permessi di amministratore (sudo)
+          # Crea l'utente RDP e gli assegna i permessi sudo
           sudo useradd -m -s /bin/bash RDP
           printf 'RDP:%s\n' "$PASSWORD" | sudo chpasswd
           sudo usermod -aG sudo RDP
           
-          # Imposta la sessione desktop direttamente nella home dell'utente RDP
+          # Imposta la sessione desktop nella home dell'utente RDP
           echo "xfce4-session" | sudo tee /home/RDP/.xsession > /dev/null
           sudo chown RDP:RDP /home/RDP/.xsession
           
@@ -57,7 +56,6 @@ jobs:
         run: |
           sudo tailscale up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$GITHUB_RUN_ID
           
-          # Attende che Tailscale assegni un IPv4
           TS_IP=""
           RETRIES=0
           while [ -z "$TS_IP" ] && [ $RETRIES -lt 10 ]; do
@@ -75,7 +73,6 @@ jobs:
       - name: Verify RDP Accessibility
         run: |
           echo "Tailscale IP: $TAILSCALE_IP"
-          # Verifica che la porta 3389 (XRDP) risponda correttamente
           if ! nc -zvw5 $TAILSCALE_IP 3389; then
             echo "TCP connection to RDP port 3389 failed"
             exit 1
