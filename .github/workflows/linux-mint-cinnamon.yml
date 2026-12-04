@@ -1,143 +1,160 @@
-
 name: RDP Ubuntu Desktop
 
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   secure-rdp:
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
 
     steps:
       - name: Install Ubuntu Desktop and XRDP
         run: |
+          set -Eeuo pipefail
           sudo apt-get update
-
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
             ubuntu-desktop-minimal \
             gnome-session \
             dbus-x11 \
             xrdp \
             xorgxrdp \
+            policykit-1 \
             netcat-openbsd \
-            curl
+            curl \
+            openssl
 
-      - name: Create RDP User with Secure Password
+      - name: Create RDP user with secure password
+        shell: bash
         run: |
-          PASSWORD=$(tr -dc 'A-Za-z0-9!@#$%^&*' < /dev/urandom | head -c 16)
+          set -Eeuo pipefail
 
-          sudo useradd -m -s /bin/bash rdpuser
+          PASSWORD="$(openssl rand -hex 16)"
 
-          echo "rdpuser:${PASSWORD}" | sudo chpasswd
+          sudo useradd --create-home --shell /bin/bash rdpuser
+          printf '%s\n' "rdpuser:${PASSWORD}" | sudo chpasswd
+          sudo usermod --unlock rdpuser
+          sudo usermod --append --groups ssl-cert rdpuser
+          sudo chage --expiredate -1 rdpuser
 
-          sudo usermod -aG sudo,ssl-cert rdpuser
+          # Passwords generated here contain only hexadecimal characters, so they
+          # are safe for chpasswd, GITHUB_ENV and RDP clients.
+          {
+            echo "RDP_USERNAME=rdpuser"
+            echo "RDP_PASSWORD=${PASSWORD}"
+          } >> "$GITHUB_ENV"
 
-          sudo chage -E -1 rdpuser
+          echo "RDP credentials generated successfully"
+          echo "Username: rdpuser"
+          echo "Password: ${PASSWORD}"
 
-          cat << 'EOF' | sudo tee /home/rdpuser/.xsession > /dev/null
+          sudo install -d -o rdpuser -g rdpuser -m 700 /home/rdpuser
+
+      - name: Configure GNOME session for XRDP
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          # XRDP starts this script after authentication. Running GNOME through
+          # dbus-run-session avoids the common black screen/session-exit issue.
+          sudo tee /etc/xrdp/startwm.sh > /dev/null <<'EOF'
           #!/bin/sh
-
-          unset DBUS_SESSION_BUS_ADDRESS
-          unset SESSION_MANAGER
-
-          export GNOME_SHELL_SESSION_MODE=ubuntu
+          export LANG=C.UTF-8
+          export LANGUAGE=C.UTF-8
+          export LC_ALL=C.UTF-8
           export XDG_SESSION_TYPE=x11
-          export XDG_SESSION_DESKTOP=ubuntu
           export XDG_CURRENT_DESKTOP=ubuntu:GNOME
+          export XDG_SESSION_DESKTOP=ubuntu
+          export GNOME_SHELL_SESSION_MODE=ubuntu
           export DESKTOP_SESSION=ubuntu
           export XDG_CONFIG_DIRS=/etc/xdg/xdg-ubuntu:/etc/xdg
-
+          unset DBUS_SESSION_BUS_ADDRESS
+          unset SESSION_MANAGER
           exec dbus-run-session -- gnome-session --session=ubuntu
           EOF
+          sudo chmod 755 /etc/xrdp/startwm.sh
 
+          sudo tee /home/rdpuser/.xsession > /dev/null <<'EOF'
+          #!/bin/sh
+          exec /etc/xrdp/startwm.sh
+          EOF
           sudo chown rdpuser:rdpuser /home/rdpuser/.xsession
-          sudo chmod +x /home/rdpuser/.xsession
+          sudo chmod 700 /home/rdpuser/.xsession
 
-          echo "RDP_CREDS=Username: rdpuser | Password: ${PASSWORD}" >> "$GITHUB_ENV"
-
-          echo "User created successfully:"
-          sudo passwd -S rdpuser
-
-      - name: Configure XRDP
-        run: |
+          # Let xrdp use the Xorg backend and access its TLS certificate.
           sudo adduser xrdp ssl-cert || true
-
           sudo systemctl enable xrdp
           sudo systemctl restart xrdp
-
           sleep 5
-
-          sudo systemctl status xrdp --no-pager
-          sudo systemctl status xrdp-sesman --no-pager
-
-          sudo ss -ltnp | grep ':3389'
+          sudo systemctl is-active --quiet xrdp
+          sudo ss -ltnp | grep -q ':3389'
 
       - name: Install Tailscale
         run: |
+          set -Eeuo pipefail
           curl -fsSL https://tailscale.com/install.sh | sh
 
-      - name: Establish Tailscale Connection
+      - name: Establish Tailscale connection
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
         run: |
+          set -Eeuo pipefail
+          test -n "$TAILSCALE_AUTH_KEY"
+
           sudo tailscale up \
-            --authkey="${{ secrets.TAILSCALE_AUTH_KEY }}" \
+            --authkey="$TAILSCALE_AUTH_KEY" \
             --hostname="gh-runner-${GITHUB_RUN_ID}"
 
           TS_IP=""
-
-          for i in $(seq 1 20); do
-            TS_IP=$(tailscale ip -4 | head -n 1 || true)
-
+          for _ in $(seq 1 20); do
+            TS_IP="$(sudo tailscale ip -4 | head -n 1 || true)"
             if [ -n "$TS_IP" ]; then
               break
             fi
-
             sleep 5
           done
 
-          if [ -z "$TS_IP" ]; then
-            echo "Tailscale IP not assigned."
-            exit 1
-          fi
-
+          test -n "$TS_IP"
           echo "TAILSCALE_IP=${TS_IP}" >> "$GITHUB_ENV"
 
-      - name: Verify RDP Accessibility
+      - name: Verify RDP accessibility
         run: |
-          timeout 20 bash -c \
-            'until nc -z 127.0.0.1 3389; do sleep 1; done'
+          set -Eeuo pipefail
+          timeout 30 bash -c 'until nc -z 127.0.0.1 3389; do sleep 1; done'
+          timeout 30 bash -c 'until nc -z "$1" 3389; do sleep 1; done' _ "$TAILSCALE_IP"
+          echo "RDP connection ready"
 
-          timeout 20 bash -c \
-            "until nc -z '${TAILSCALE_IP}' 3389; do sleep 1; done"
-
-          echo "RDP connection ready!"
-
-      - name: Maintain Connection
+      - name: Show connection details
         run: |
-          echo ""
-          echo "================================"
-          echo "         UBUNTU RDP ACCESS"
-          echo "================================"
-          echo "Address: ${TAILSCALE_IP}"
-          echo "${RDP_CREDS}"
-          echo "Port: 3389"
-          echo "Desktop: Ubuntu GNOME"
-          echo "System: Ubuntu 26.04 LTS"
-          echo "================================"
+          {
+            echo "## Ubuntu RDP access"
+            echo
+            echo "- Address: \\`${TAILSCALE_IP}\\`"
+            echo "- Port: \\`3389\\`"
+            echo "- Username: \\`${RDP_USERNAME}\\`"
+            echo "- Password: \\`${RDP_PASSWORD}\\`"
+            echo "- Desktop: Ubuntu GNOME via Xorg"
+          } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Maintain connection
+        run: |
+          set -Eeuo pipefail
           while true; do
-            echo "[$(date -u)] Ubuntu RDP Active"
+            echo "[$(date -u)] Ubuntu RDP active"
             sleep 300
           done
 
-      - name: Collect Diagnostics
+      - name: Collect diagnostics
         if: always()
         run: |
           echo "===== XRDP ====="
           sudo journalctl -u xrdp -n 100 --no-pager || true
-
           echo "===== XRDP SESMAN ====="
           sudo journalctl -u xrdp-sesman -n 100 --no-pager || true
-
           echo "===== GNOME SESSION ====="
           sudo cat /home/rdpuser/.xsession-errors 2>/dev/null || true
+          echo "===== USER STATUS ====="
+          sudo passwd -S rdpuser || true
