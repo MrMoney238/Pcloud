@@ -1,223 +1,97 @@
-
 name: RDP
-
 on:
   workflow_dispatch:
 
 jobs:
   secure-rdp:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 360
-
     steps:
-
-      - name: Configure Linux RDP Settings
+      - name: Configure Core RDP Settings
         run: |
           set -e
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update
+          sudo apt-get install -y xfce4 xfce4-goodies xrdp dbus-x11 netcat-openbsd
 
-          echo "Updating Ubuntu packages..."
+          echo "startxfce4" | sudo tee /etc/skel/.xsession
+          sudo sed -i 's/^new_cursors=true/new_cursors=false/' /etc/xrdp/xrdp.ini
 
-          timeout 900s sudo apt-get update -o Acquire::Retries=3
-
-          echo "Installing XFCE and XRDP..."
-
-          timeout 1200s sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            xfce4 \
-            xfce4-terminal \
-            xrdp \
-            xorgxrdp \
-            dbus-x11
-
-          echo "Configuring XRDP permissions..."
-
-          sudo usermod -aG ssl-cert xrdp
-
-          echo "Configuring XFCE session..."
-
-          sudo tee /etc/skel/.xsession >/dev/null <<'EOF'
-          #!/bin/sh
-          unset DBUS_SESSION_BUS_ADDRESS
-          unset XDG_RUNTIME_DIR
-          export XDG_SESSION_TYPE=x11
-          exec startxfce4
-          EOF
-
-          echo "Configuring XRDP services..."
-
-          sudo systemctl enable xrdp
-          sudo systemctl enable xrdp-sesman
+          sudo systemctl enable --now xrdp
+          sudo systemctl restart xrdp
 
       - name: Create RDP User with Secure Password
         run: |
           set -e
+          RDP_USER="rdpuser"
+          RDP_PASS=$(tr -dc 'A-Za-z0-9!@#$%^&*' </dev/urandom | head -c 16)
 
-          echo "Creating RDP user..."
+          sudo useradd -m -s /bin/bash "$RDP_USER"
+          echo "${RDP_USER}:${RDP_PASS}" | sudo chpasswd
+          sudo usermod -aG sudo "$RDP_USER"
+          echo "startxfce4" | sudo tee "/home/${RDP_USER}/.xsession"
+          sudo chown "${RDP_USER}:${RDP_USER}" "/home/${RDP_USER}/.xsession"
 
-          PASSWORD="$(python3 - <<'PY'
-          import secrets
-          import string
-
-          special = "!@#$%^&*()-_=+[]{}"
-
-          chars = [
-              secrets.choice(string.ascii_uppercase),
-              secrets.choice(string.ascii_lowercase),
-              secrets.choice(string.digits),
-              secrets.choice(special)
-          ]
-
-          alphabet = string.ascii_letters + string.digits + special
-
-          chars += [
-              secrets.choice(alphabet)
-              for _ in range(20)
-          ]
-
-          secrets.SystemRandom().shuffle(chars)
-
-          print("".join(chars))
-          PY
-          )"
-
-          if ! id RDP >/dev/null 2>&1; then
-            sudo useradd --create-home --shell /bin/bash RDP
-          fi
-
-          echo "RDP:${PASSWORD}" | sudo chpasswd
-
-          sudo usermod -aG sudo RDP
-
-          sudo tee /home/RDP/.xsession >/dev/null <<'EOF'
-          #!/bin/sh
-          unset DBUS_SESSION_BUS_ADDRESS
-          unset XDG_RUNTIME_DIR
-          export XDG_SESSION_TYPE=x11
-          exec startxfce4
-          EOF
-
-          sudo chmod 700 /home/RDP/.xsession
-          sudo chown RDP:RDP /home/RDP/.xsession
-
-          sudo systemctl restart xrdp
-
-          sudo systemctl is-active --quiet xrdp
-
-          echo "RDP_CREDS=User: RDP | Password: ${PASSWORD}" >> "$GITHUB_ENV"
-
-          echo "RDP user created successfully."
+          id "$RDP_USER" >/dev/null
+          echo "RDP_CREDS=User: ${RDP_USER} | Password: ${RDP_PASS}" >> "$GITHUB_ENV"
 
       - name: Install Tailscale
         run: |
           set -e
-
-          echo "Installing Tailscale..."
-
           curl -fsSL https://tailscale.com/install.sh | sh
-
           sudo systemctl enable --now tailscaled
 
-          echo "Tailscale installed successfully."
-
       - name: Establish Tailscale Connection
-        env:
-          TS_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
         run: |
           set -e
-
-          if [ -z "$TS_AUTH_KEY" ]; then
-            echo "Missing TAILSCALE_AUTH_KEY secret."
-            exit 1
-          fi
-
-          echo "Connecting to Tailscale..."
-
-          sudo tailscale up \
-            --authkey="$TS_AUTH_KEY" \
-            --hostname="gh-runner-${GITHUB_RUN_ID}"
+          sudo tailscale up --authkey="${{ secrets.TAILSCALE_AUTH_KEY }}" --hostname="gh-runner-${GITHUB_RUN_ID}"
 
           TS_IP=""
-
-          for attempt in $(seq 1 30); do
-
-            TS_IP="$(sudo tailscale ip -4 2>/dev/null | head -n1 || true)"
-
+          for i in $(seq 1 15); do
+            TS_IP=$(tailscale ip -4 | head -n 1 || true)
             if [ -n "$TS_IP" ]; then
               break
             fi
-
-            echo "Waiting for Tailscale IP... ($attempt/30)"
-            sleep 2
-
+            sleep 3
           done
 
           if [ -z "$TS_IP" ]; then
-            echo "Tailscale IP not assigned."
+            echo "Tailscale IP not assigned. Exiting."
             exit 1
           fi
 
           echo "TAILSCALE_IP=$TS_IP" >> "$GITHUB_ENV"
 
-          echo "Tailscale connected: $TS_IP"
-
       - name: Verify RDP Accessibility
         run: |
           set -e
+          echo "Tailscale IP: $TAILSCALE_IP"
 
-          echo "Checking XRDP service..."
-
-          sudo systemctl restart xrdp
-
-          if ! sudo systemctl is-active --quiet xrdp; then
-            echo "XRDP service is not running."
-            sudo journalctl -u xrdp -n 50 --no-pager
-            exit 1
-          fi
-
-          echo "Checking local RDP port..."
-
-          LOCAL_OK=false
-
-          for attempt in $(seq 1 30); do
-
-            if timeout 3 bash -c '</dev/tcp/127.0.0.1/3389' 2>/dev/null; then
-              LOCAL_OK=true
+          READY=0
+          for i in $(seq 1 15); do
+            if nc -z -w 3 127.0.0.1 3389 && nc -z -w 3 "$TAILSCALE_IP" 3389; then
+              READY=1
               break
             fi
-
-            echo "Waiting for XRDP... ($attempt/30)"
             sleep 2
-
           done
 
-          if [ "$LOCAL_OK" != "true" ]; then
-            echo "XRDP port 3389 is unavailable."
-            sudo journalctl -u xrdp -n 50 --no-pager
+          if [ "$READY" -ne 1 ]; then
+            echo "TCP connection to RDP port 3389 failed"
             exit 1
           fi
 
-          echo "Checking Tailscale connectivity..."
-
-          if ! timeout 5 bash -c "</dev/tcp/${TAILSCALE_IP}/3389" 2>/dev/null; then
-            echo "TCP connection to RDP failed."
-            sudo journalctl -u xrdp -n 50 --no-pager
-            exit 1
-          fi
-
-          echo "RDP connectivity successful!"
+          echo "TCP connectivity successful!"
 
       - name: Maintain Connection
         run: |
           echo ""
-          echo "========== RDP ACCESS =========="
-          echo "System: Ubuntu 24.04 LTS"
-          echo "Desktop: XFCE"
+          echo "=== RDP ACCESS ==="
           echo "Address: $TAILSCALE_IP"
           echo "$RDP_CREDS"
-          echo "Port: 3389"
-          echo "================================"
+          echo "=================="
           echo ""
-
           while true; do
-            echo "[$(date)] RDP Active - Cancel workflow to terminate"
+            echo "[$(date -u '+%Y-%m-%d %H:%M:%S UTC')] RDP Active - Cancel the workflow to terminate"
             sleep 300
           done
