@@ -40,9 +40,16 @@ jobs:
           export XDG_CONFIG_DIRS=/etc/xdg
           export XDG_DATA_DIRS=/usr/share/xfce4:/usr/local/share:/usr/share
           export XDG_CURRENT_DESKTOP=XFCE
+          export XDG_SESSION_DESKTOP=xfce
           unset DBUS_SESSION_BUS_ADDRESS
-          unset XDG_RUNTIME_DIR
-          exec dbus-launch --exit-with-session startxfce4
+          # Avvia un bus D-Bus di sessione e usalo per tutto XFCE
+          eval "$(dbus-launch --sh-syntax --exit-with-session)"
+          export DBUS_SESSION_BUS_ADDRESS
+          # Avvia xfconfd esplicitamente sullo stesso bus
+          XFCONFD=$(find /usr/lib -name xfconfd -type f 2>/dev/null | head -n1)
+          [ -n "$XFCONFD" ] && "$XFCONFD" &
+          sleep 2
+          exec startxfce4
           XEOF
           sudo chown rdp:rdp /home/rdp/.xsession
           sudo chmod +x /home/rdp/.xsession
@@ -95,5 +102,8 @@ jobs:
           # Keep runner active indefinitely (or until manually cancelled)
           while true; do
             echo "[$(date)] RDP Active - Cancel the workflow to terminate"
+            echo "--- ultimi errori sessione (debug) ---"
+            sudo tail -n 20 /home/rdp/.xsession-errors 2>/dev/null || true
+            sudo tail -n 10 /var/log/xrdp-sesman.log 2>/dev/null || true
             sleep 300
           done
