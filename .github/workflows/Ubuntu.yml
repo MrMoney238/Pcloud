@@ -500,6 +500,159 @@ jobs:
             sleep 60
 
           done
+         if ! sudo systemctl is-active --quiet xrdp-sesman; then
+            echo "Errore avvio XRDP Sesman."
+            sudo journalctl -u xrdp-sesman -n 60 --no-pager
+            exit 1
+          fi
+
+          echo "XRDP funzionante."
+
+      # 7. Installazione Tailscale
+      - name: Install Tailscale
+        run: |
+          set -euo pipefail
+
+          curl -fsSL https://tailscale.com/install.sh | sh
+
+          sudo systemctl enable --now tailscaled
+
+          echo "Tailscale installato."
+
+      # 8. Connessione Tailscale
+      - name: Establish Tailscale Connection
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$TAILSCALE_AUTH_KEY" ]; then
+            echo "Errore: TAILSCALE_AUTH_KEY non configurata."
+            exit 1
+          fi
+
+          sudo tailscale up \
+            --authkey="$TAILSCALE_AUTH_KEY" \
+            --hostname="gh-runner-$GITHUB_RUN_ID" \
+            --accept-dns=false
+
+          tsIP=""
+
+          for attempt in $(seq 1 30); do
+
+            tsIP=$(sudo tailscale ip -4 2>/dev/null | head -n1 || true)
+
+            if [ -n "$tsIP" ]; then
+              break
+            fi
+
+            echo "Attesa assegnazione IP Tailscale..."
+            sleep 5
+          done
+
+          if [ -z "$tsIP" ]; then
+            echo "Impossibile ottenere IP Tailscale."
+            exit 1
+          fi
+
+          echo "TAILSCALE_IP=$tsIP" >> "$GITHUB_ENV"
+
+          echo "IP Tailscale assegnato: $tsIP"
+
+      # 9. Verifica accessibilità RDP
+      - name: Verify RDP Accessibility
+        run: |
+          set -euo pipefail
+
+          echo "Indirizzo: $TAILSCALE_IP"
+
+          connected=false
+
+          for attempt in $(seq 1 30); do
+
+            if timeout 5 bash -c \
+              "</dev/tcp/$TAILSCALE_IP/3389" 2>/dev/null; then
+
+              connected=true
+              break
+            fi
+
+            echo "Attesa disponibilità porta RDP..."
+            sleep 3
+          done
+
+          if [ "$connected" != true ]; then
+
+            echo "Connessione RDP non disponibile."
+
+            sudo systemctl status xrdp --no-pager || true
+            sudo systemctl status xrdp-sesman --no-pager || true
+
+            sudo journalctl -u xrdp -n 60 --no-pager || true
+
+            exit 1
+          fi
+
+          echo "Connessione RDP verificata!"
+
+      # 10. Mantenimento connessione
+      - name: Maintain Connection
+        run: |
+          set -euo pipefail
+
+          echo
+          echo "=========================================="
+          echo "       UBUNTU GNOME LIGHTWEIGHT RDP"
+          echo "=========================================="
+          echo
+          echo "Sistema: Ubuntu 24.04 LTS"
+          echo "Desktop: Ubuntu GNOME Lightweight"
+          echo "Indirizzo: $TAILSCALE_IP"
+          echo "Porta: 3389"
+          echo "Username: rdp"
+          echo "Password: $RDP_PASSWORD"
+          echo
+          echo "Browser: Mozilla Firefox"
+          echo "Rendering: Software (llvmpipe)"
+          echo "Connessione: Tailscale + XRDP"
+          echo "Durata massima: 360 minuti"
+          echo
+          echo "=========================================="
+
+          while true; do
+
+            echo
+            echo "[$(date)] Ubuntu GNOME RDP attivo"
+
+            echo "--- Stato XRDP ---"
+            sudo systemctl is-active xrdp || true
+
+            echo "--- Stato XRDP Sesman ---"
+            sudo systemctl is-active xrdp-sesman || true
+
+            echo "--- Processi GNOME ---"
+            pgrep -af 'gnome-session|gnome-shell' || \
+              echo "Sessione GNOME non ancora avviata"
+
+            echo "--- Firefox ---"
+            command -v firefox || true
+
+            echo "--- Utilizzo RAM ---"
+            free -h
+
+            echo "--- Utilizzo CPU ---"
+            uptime
+
+            echo "--- Ultimi errori sessione ---"
+            sudo grep -v CRITICAL /home/rdp/.xsession-errors 2>/dev/null \
+              | tail -n 20 || true
+
+            echo "--- Stato Tailscale ---"
+            sudo tailscale status || true
+
+            sleep 60
+
+          done
       fi
 
           echo "Connessione RDP verificata!"
