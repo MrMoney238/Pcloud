@@ -1,4 +1,3 @@
-
 name: RDP Ubuntu GNOME
 
 on:
@@ -17,9 +16,22 @@ jobs:
         run: |
           set -euo pipefail
 
+          # Impedisce a needrestart di riavviare servizi (rete inclusa)
+          sudo mkdir -p /etc/needrestart/conf.d
+          printf '%s\n' "\$nrconf{restart} = 'l';" "\$nrconf{kernelhints} = 0;" \
+            | sudo tee /etc/needrestart/conf.d/99-ci.conf >/dev/null
+
+          # Impedisce ai pacchetti di avviare servizi durante l'installazione
+          printf '#!/bin/sh\nexit 101\n' | sudo tee /usr/sbin/policy-rc.d >/dev/null
+          sudo chmod +x /usr/sbin/policy-rc.d
+
+          export NEEDRESTART_MODE=l
+          export NEEDRESTART_SUSPEND=1
+          export DEBIAN_FRONTEND=noninteractive
+
           sudo apt-get update
 
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+          sudo -E apt-get install -y \
             ubuntu-desktop-minimal \
             gnome-session \
             gnome-shell \
@@ -42,8 +54,12 @@ jobs:
           # Configurazione XRDP
           sudo usermod -aG ssl-cert xrdp
 
-          # XRDP utilizza Xorg
+          # XRDP utilizza Xorg: gdm3 non deve partire
           sudo systemctl disable gdm3 || true
+          sudo systemctl mask gdm3 || true
+
+          # Da qui i servizi possono tornare ad avviarsi normalmente
+          sudo rm -f /usr/sbin/policy-rc.d
 
           # Avvio automatico XRDP
           sudo systemctl enable xrdp
@@ -60,7 +76,7 @@ jobs:
           upper = string.ascii_uppercase
           lower = string.ascii_lowercase
           digits = string.digits
-          special = "!@#$%^&*()-_=+[]{}.,?"
+          special = "!@#%^&*()-_=+[]{}.,?"
 
           chars = (
               [secrets.choice(upper) for _ in range(4)] +
@@ -93,7 +109,11 @@ jobs:
 
           export GTK_THEME=Yaru-dark
 
-          exec dbus-run-session -- gnome-session --session=ubuntu
+          if [ -n "$DBUS_SESSION_BUS_ADDRESS" ]; then
+            exec gnome-session --session=ubuntu
+          else
+            exec dbus-run-session -- gnome-session --session=ubuntu
+          fi
           EOF
 
           sudo chmod +x /home/rdp/.xsession
@@ -121,6 +141,10 @@ jobs:
       # 3. Installazione Mozilla Firefox DEB
       - name: Install Mozilla Firefox
         timeout-minutes: 15
+        env:
+          NEEDRESTART_MODE: l
+          NEEDRESTART_SUSPEND: "1"
+          DEBIAN_FRONTEND: noninteractive
         run: |
           set -euo pipefail
 
@@ -160,7 +184,7 @@ jobs:
 
           echo "Installazione Firefox..."
 
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+          sudo -E apt-get install -y \
             --allow-downgrades \
             firefox \
             firefox-l10n-it
@@ -306,8 +330,8 @@ jobs:
             command -v firefox || true
 
             echo "--- Ultimi errori sessione ---"
-            sudo tail -n 20 \
-              /home/rdp/.xsession-errors 2>/dev/null || true
+            sudo grep -v CRITICAL /home/rdp/.xsession-errors 2>/dev/null \
+              | tail -n 30 || true
 
             echo "--- Stato Tailscale ---"
             sudo tailscale status || true
