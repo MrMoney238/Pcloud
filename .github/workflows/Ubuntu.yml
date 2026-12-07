@@ -12,6 +12,22 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y xrdp xfce4 xfce4-session xfce4-goodies dbus dbus-x11 xorgxrdp
           sudo systemctl enable --now dbus
           sudo adduser xrdp ssl-cert
+          # Sostituisce lo script di avvio sessione di xrdp con uno proprio
+          sudo tee /etc/xrdp/startwm.sh >/dev/null <<'XEOF'
+          #!/bin/sh
+          export XDG_CONFIG_DIRS=/etc/xdg
+          export XDG_DATA_DIRS=/usr/share/xfce4:/usr/local/share:/usr/share
+          export XDG_CURRENT_DESKTOP=XFCE
+          export XDG_SESSION_DESKTOP=xfce
+          unset DBUS_SESSION_BUS_ADDRESS
+          eval "$(dbus-launch --sh-syntax --exit-with-session)"
+          export DBUS_SESSION_BUS_ADDRESS
+          XFCONFD=$(find /usr/lib -name xfconfd -type f 2>/dev/null | head -n1)
+          [ -n "$XFCONFD" ] && "$XFCONFD" &
+          sleep 2
+          exec startxfce4 >> "$HOME/.xsession-errors" 2>&1
+          XEOF
+          sudo chmod +x /etc/xrdp/startwm.sh
           # Per test: consenti qualsiasi connessione in ingresso sulla porta 3389
           sudo ufw allow 3389/tcp || true
           sudo systemctl enable xrdp
@@ -105,5 +121,5 @@ jobs:
             echo "--- ultimi errori sessione (debug) ---"
             sudo tail -n 20 /home/rdp/.xsession-errors 2>/dev/null || true
             sudo tail -n 10 /var/log/xrdp-sesman.log 2>/dev/null || true
-            sleep 300
+            sleep 60
           done
