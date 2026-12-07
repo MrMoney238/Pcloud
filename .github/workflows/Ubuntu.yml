@@ -9,7 +9,7 @@ jobs:
       - name: Configure Core RDP Settings
         run: |
           sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y xrdp xorgxrdp lxde-core lxterminal dbus dbus-x11
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y xrdp xorgxrdp lxde-core lxterminal dbus dbus-x11 x11-xserver-utils
           sudo systemctl enable --now dbus
           sudo adduser xrdp ssl-cert
           # Script di avvio sessione di xrdp con desktop LXDE
@@ -17,9 +17,12 @@ jobs:
           #!/bin/sh
           export XDG_CURRENT_DESKTOP=LXDE
           export XDG_SESSION_DESKTOP=LXDE
+          export GTK_THEME=Yaru-dark
           unset DBUS_SESSION_BUS_ADDRESS
           eval "$(dbus-launch --sh-syntax --exit-with-session)"
           export DBUS_SESSION_BUS_ADDRESS
+          # Scala interfaccia: 96 = 100%, 120 = 125%, 144 = 150%, 192 = 200%
+          printf 'Xft.dpi: 144\nXcursor.size: 32\n' | xrdb -merge
           exec startlxde >> "$HOME/.xsession-errors" 2>&1
           XEOF
           sudo chmod +x /etc/xrdp/startwm.sh
@@ -27,6 +30,55 @@ jobs:
           sudo ufw allow 3389/tcp || true
           sudo systemctl enable xrdp
           sudo systemctl restart xrdp
+
+      - name: Apply Ubuntu-like theme and scaling
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y yaru-theme-gtk yaru-theme-icon fonts-ubuntu gtk2-engines-murrine ubuntu-wallpapers || true
+          CONF=/etc/xdg/lxsession/LXDE/desktop.conf
+          sudo sed -i 's|^sNet/ThemeName=.*|sNet/ThemeName=Yaru-dark|' $CONF || true
+          sudo sed -i 's|^sNet/IconThemeName=.*|sNet/IconThemeName=Yaru|' $CONF || true
+          sudo sed -i 's|^sGtk/FontName=.*|sGtk/FontName=Ubuntu 11|' $CONF || true
+          sudo sed -i 's|^iGtk/CursorThemeSize=.*|iGtk/CursorThemeSize=32|' $CONF || true
+          # Pannello in basso, piu' grande
+          PANEL=/etc/xdg/lxpanel/LXDE/panels/panel
+          sudo sed -i '0,/height=[0-9]*/s//height=48/' $PANEL || true
+          sudo sed -i '0,/iconsize=[0-9]*/s//iconsize=40/' $PANEL || true
+          sudo sed -i 's|^\(\s*\)edge=.*|\1edge=bottom|' $PANEL || true
+          # Sfondo Ubuntu, se disponibile
+          WP=$(find /usr/share/backgrounds -maxdepth 2 \( -iname '*jammy*' -o -iname 'warty-final-ubuntu.png' \) 2>/dev/null | head -n1)
+          if [ -n "$WP" ]; then
+            sudo sed -i "s|^wallpaper=.*|wallpaper=$WP|; s|^wallpaper_mode=.*|wallpaper_mode=crop|" /etc/xdg/pcmanfm/LXDE/desktop-items-0.conf || true
+          fi
+
+      - name: Install browsers (Firefox deb, Chrome, Edge)
+        run: |
+          # Firefox: versione deb da PPA Mozilla (lo snap non funziona su xrdp)
+          sudo add-apt-repository -y ppa:mozillateam/ppa
+          printf 'Package: *\nPin: release o=LP-PPA-mozillateam\nPin-Priority: 1001\n' | sudo tee /etc/apt/preferences.d/mozilla-firefox >/dev/null
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades firefox || true
+
+          # Google Chrome
+          if ! command -v google-chrome >/dev/null 2>&1; then
+            wget -q -O /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y /tmp/chrome.deb || true
+          fi
+
+          # Microsoft Edge
+          if ! command -v microsoft-edge >/dev/null 2>&1; then
+            curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor | sudo tee /usr/share/keyrings/microsoft-edge.gpg >/dev/null
+            echo "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft-edge.gpg] https://packages.microsoft.com/repos/edge stable main" | sudo tee /etc/apt/sources.list.d/microsoft-edge-rdp.list >/dev/null
+            sudo apt-get update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y microsoft-edge-stable || true
+          fi
+
+          # Flag di compatibilita' per sessioni remote (niente GPU, sandbox, /dev/shm piccolo)
+          FLAGS="--no-sandbox --disable-gpu --disable-dev-shm-usage --password-store=basic"
+          for f in /usr/share/applications/google-chrome.desktop /usr/share/applications/microsoft-edge.desktop; do
+            if [ -f "$f" ]; then
+              sudo sed -i -E "s|^(Exec=/usr/bin/[a-z-]+)|\1 $FLAGS|" "$f"
+            fi
+          done
 
       - name: Create RDP User with Secure Password
         run: |
@@ -50,6 +102,10 @@ jobs:
             echo "User creation failed"
             exit 1
           fi
+          # Impostazioni GTK per il tema Ubuntu
+          sudo -u rdp mkdir -p /home/rdp/.config/gtk-3.0
+          printf '[Settings]\ngtk-theme-name=Yaru-dark\ngtk-icon-theme-name=Yaru\ngtk-font-name=Ubuntu 11\ngtk-cursor-theme-size=32\n' | sudo -u rdp tee /home/rdp/.config/gtk-3.0/settings.ini >/dev/null
+          printf 'gtk-theme-name="Yaru-dark"\ngtk-icon-theme-name="Yaru"\ngtk-font-name="Ubuntu 11"\n' | sudo -u rdp tee /home/rdp/.gtkrc-2.0 >/dev/null
           echo "RDP_CREDS=User: rdp | Password: $password" >> "$GITHUB_ENV"
 
       - name: Install Tailscale
