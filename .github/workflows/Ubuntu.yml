@@ -109,6 +109,10 @@ jobs:
 
           export GTK_THEME=Yaru-dark
 
+          # Nessuna GPU: forza il rendering software (llvmpipe)
+          export LIBGL_ALWAYS_SOFTWARE=1
+          export GALLIUM_DRIVER=llvmpipe
+
           if [ -n "$DBUS_SESSION_BUS_ADDRESS" ]; then
             exec gnome-session --session=ubuntu
           else
@@ -194,6 +198,53 @@ jobs:
           firefox --version
 
           echo "Firefox installato correttamente!"
+
+      # 3b. Ottimizzazione prestazioni
+      - name: Optimize performance
+        run: |
+          set -euo pipefail
+
+          # GNOME: niente animazioni, sfondo tinta unita, niente blocco schermo
+          sudo tee /usr/share/glib-2.0/schemas/99_perf.gschema.override >/dev/null <<'EOF'
+          [org.gnome.desktop.interface]
+          enable-animations=false
+          enable-hot-corners=false
+
+          [org.gnome.desktop.background]
+          picture-options='none'
+          primary-color='#2c001e'
+          secondary-color='#2c001e'
+
+          [org.gnome.desktop.screensaver]
+          lock-enabled=false
+          idle-activation-enabled=false
+
+          [org.gnome.desktop.session]
+          idle-delay=uint32 0
+
+          [org.gnome.settings-daemon.plugins.power]
+          sleep-inactive-ac-type='nothing'
+          idle-dim=false
+          EOF
+          sudo glib-compile-schemas /usr/share/glib-2.0/schemas || true
+
+          # XRDP: meno dati da inviare e meno latenza
+          sudo sed -i 's/^max_bpp=.*/max_bpp=16/' /etc/xrdp/xrdp.ini || true
+          grep -q '^tcp_nodelay' /etc/xrdp/xrdp.ini \
+            || sudo sed -i '/^\[Globals\]/a tcp_nodelay=true' /etc/xrdp/xrdp.ini
+
+          # Servizi in background che consumano CPU senza servire
+          sudo systemctl disable --now snapd.service snapd.socket \
+            unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer \
+            packagekit.service ModemManager.service whoopsie.service apport.service \
+            2>/dev/null || true
+          sudo systemctl --global mask tracker-miner-fs-3.service \
+            tracker-extract-3.service tracker-miner-fs-control-3.service 2>/dev/null || true
+          sudo rm -f /etc/xdg/autostart/org.gnome.Software.desktop \
+            /etc/xdg/autostart/update-notifier.desktop \
+            /etc/xdg/autostart/gnome-software-service.desktop
+
+          echo "Ottimizzazioni applicate."
 
       # 4. Avvio dei servizi XRDP
       - name: Start and Verify XRDP
