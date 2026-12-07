@@ -9,11 +9,8 @@ jobs:
       - name: Configure Core RDP Settings
         run: |
           sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y xrdp xfce4 xfce4-goodies dbus-x11
-          # Usa XFCE come sessione desktop
-          echo "xfce4-session" | sudo tee /etc/xrdp/startwm-session >/dev/null
-          sudo sed -i 's/^test -x \/etc\/X11\/Xsession/#&/;s/^exec \/bin\/sh \/etc\/X11\/Xsession/#&/' /etc/xrdp/startwm.sh
-          echo "startxfce4" | sudo tee -a /etc/xrdp/startwm.sh >/dev/null
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y xrdp xfce4 xfce4-session xfce4-goodies dbus dbus-x11 xorgxrdp
+          sudo systemctl enable --now dbus
           sudo adduser xrdp ssl-cert
           # Per test: consenti qualsiasi connessione in ingresso sulla porta 3389
           sudo ufw allow 3389/tcp || true
@@ -38,8 +35,17 @@ jobs:
           sudo useradd -m -s /bin/bash rdp
           echo "rdp:$password" | sudo chpasswd
           sudo usermod -aG sudo rdp
-          echo "startxfce4" | sudo tee /home/rdp/.xsession >/dev/null
+          sudo tee /home/rdp/.xsession >/dev/null <<'XEOF'
+          #!/bin/sh
+          export XDG_CONFIG_DIRS=/etc/xdg
+          export XDG_DATA_DIRS=/usr/share/xfce4:/usr/local/share:/usr/share
+          export XDG_CURRENT_DESKTOP=XFCE
+          unset DBUS_SESSION_BUS_ADDRESS
+          unset XDG_RUNTIME_DIR
+          exec dbus-launch --exit-with-session startxfce4
+          XEOF
           sudo chown rdp:rdp /home/rdp/.xsession
+          sudo chmod +x /home/rdp/.xsession
           if ! id rdp >/dev/null 2>&1; then
             echo "User creation failed"
             exit 1
