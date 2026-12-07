@@ -1,4 +1,4 @@
-name: RDP Ubuntu Cinnamon
+name: RDP Ubuntu GNOME
 
 on:
   workflow_dispatch:
@@ -10,8 +10,8 @@ jobs:
 
     steps:
 
-      # 1. Installazione Cinnamon e XRDP
-      - name: Configure Cinnamon Desktop
+      # 1. Installazione Ubuntu GNOME e XRDP
+      - name: Configure Ubuntu GNOME Desktop
         timeout-minutes: 30
         run: |
           set -euo pipefail
@@ -32,11 +32,9 @@ jobs:
           sudo apt-get update
 
           sudo -E apt-get install -y \
-            cinnamon \
-            cinnamon-session \
-            nemo \
-            gnome-terminal \
-            gnome-system-monitor \
+            ubuntu-desktop-minimal \
+            gnome-session \
+            gnome-shell \
             xrdp \
             xorgxrdp \
             dbus \
@@ -56,9 +54,9 @@ jobs:
           # Configurazione XRDP
           sudo usermod -aG ssl-cert xrdp
 
-          # XRDP utilizza Xorg: i display manager non devono partire
-          sudo systemctl disable gdm3 lightdm || true
-          sudo systemctl mask gdm3 lightdm || true
+          # XRDP utilizza Xorg: gdm3 non deve partire
+          sudo systemctl disable gdm3 || true
+          sudo systemctl mask gdm3 || true
 
           # Da qui i servizi possono tornare ad avviarsi normalmente
           sudo rm -f /usr/sbin/policy-rc.d
@@ -66,8 +64,8 @@ jobs:
           # Avvio automatico XRDP
           sudo systemctl enable xrdp
 
-      # 2. Creazione utente RDP e sessione Cinnamon
-      - name: Create RDP User and Configure Cinnamon
+      # 2. Creazione utente RDP e sessione GNOME
+      - name: Create RDP User and Configure GNOME
         run: |
           set -euo pipefail
 
@@ -98,36 +96,27 @@ jobs:
 
           sudo usermod -aG sudo rdp
 
-          # Configurazione sessione Cinnamon
+          # Configurazione sessione Ubuntu GNOME
           sudo tee /home/rdp/.xsession >/dev/null <<'EOF'
           #!/bin/sh
 
           export XDG_SESSION_TYPE=x11
           export GDK_BACKEND=x11
-          export DESKTOP_SESSION=cinnamon
-          export XDG_SESSION_DESKTOP=cinnamon
-          export XDG_CURRENT_DESKTOP=X-Cinnamon
+          export GNOME_SHELL_SESSION_MODE=ubuntu
+          export DESKTOP_SESSION=ubuntu
+          export XDG_SESSION_DESKTOP=ubuntu
+          export XDG_CURRENT_DESKTOP=ubuntu:GNOME
 
           export GTK_THEME=Yaru-dark
 
-          # Nessuna GPU: rendering software e Cinnamon in modalita' 2D (senza effetti GL)
+          # Nessuna GPU: forza il rendering software (llvmpipe)
           export LIBGL_ALWAYS_SOFTWARE=1
           export GALLIUM_DRIVER=llvmpipe
-          export CINNAMON_2D=true
-
-          # Sceglie il comando di sessione disponibile (2D preferito)
-          if command -v cinnamon-session-cinnamon2d >/dev/null 2>&1; then
-            SESSION_CMD=cinnamon-session-cinnamon2d
-          elif command -v cinnamon-session-cinnamon >/dev/null 2>&1; then
-            SESSION_CMD=cinnamon-session-cinnamon
-          else
-            SESSION_CMD=cinnamon-session
-          fi
 
           if [ -n "$DBUS_SESSION_BUS_ADDRESS" ]; then
-            exec "$SESSION_CMD"
+            exec gnome-session --session=ubuntu
           else
-            exec dbus-run-session -- "$SESSION_CMD"
+            exec dbus-run-session -- gnome-session --session=ubuntu
           fi
           EOF
 
@@ -215,35 +204,27 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Cinnamon: niente effetti/animazioni, sfondo tinta unita, niente blocco schermo
+          # GNOME: niente animazioni, sfondo tinta unita, niente blocco schermo
           sudo tee /usr/share/glib-2.0/schemas/99_perf.gschema.override >/dev/null <<'EOF'
-          [org.cinnamon]
-          desktop-effects=false
-          desktop-effects-workspace=false
-          desktop-effects-on-dialogs=false
-          desktop-effects-on-menus=false
-
-          [org.cinnamon.desktop.interface]
-          gtk-theme='Yaru-dark'
-          icon-theme='Yaru'
-          font-name='Ubuntu 11'
-          cursor-size=32
+          [org.gnome.desktop.interface]
           enable-animations=false
+          enable-hot-corners=false
 
-          [org.cinnamon.desktop.background]
+          [org.gnome.desktop.background]
           picture-options='none'
           primary-color='#2c001e'
           secondary-color='#2c001e'
 
-          [org.cinnamon.desktop.screensaver]
+          [org.gnome.desktop.screensaver]
           lock-enabled=false
           idle-activation-enabled=false
 
-          [org.cinnamon.desktop.session]
+          [org.gnome.desktop.session]
           idle-delay=uint32 0
 
-          [org.cinnamon.settings-daemon.plugins.power]
+          [org.gnome.settings-daemon.plugins.power]
           sleep-inactive-ac-type='nothing'
+          idle-dim=false
           EOF
           sudo glib-compile-schemas /usr/share/glib-2.0/schemas || true
 
@@ -259,8 +240,6 @@ jobs:
             2>/dev/null || true
           sudo systemctl --global mask tracker-miner-fs-3.service \
             tracker-extract-3.service tracker-miner-fs-control-3.service 2>/dev/null || true
-          sudo systemctl --global mask evolution-calendar-factory.service \
-            evolution-addressbook-factory.service evolution-source-registry.service 2>/dev/null || true
           sudo rm -f /etc/xdg/autostart/org.gnome.Software.desktop \
             /etc/xdg/autostart/update-notifier.desktop \
             /etc/xdg/autostart/gnome-software-service.desktop
@@ -318,6 +297,93 @@ jobs:
           done
 
           if [ -z "$tsIP" ]; then
+            echo "Impossibile ottenere IP Tailscale."
+            exit 1
+          fi
+
+          echo "TAILSCALE_IP=$tsIP" >> "$GITHUB_ENV"
+
+      # 7. Verifica connessione RDP
+      - name: Verify RDP Accessibility
+        run: |
+          set -euo pipefail
+
+          echo "Indirizzo Tailscale: $TAILSCALE_IP"
+
+          connected=false
+
+          for attempt in $(seq 1 20); do
+
+            if timeout 5 bash -c \
+              "</dev/tcp/$TAILSCALE_IP/3389" 2>/dev/null; then
+
+              connected=true
+              break
+            fi
+
+            echo "Attesa disponibilità porta RDP..."
+            sleep 3
+          done
+
+          if [ "$connected" != true ]; then
+            echo "Connessione RDP non disponibile."
+
+            sudo systemctl status xrdp --no-pager || true
+            sudo journalctl -u xrdp -n 50 --no-pager || true
+
+            exit 1
+          fi
+
+          echo "Connessione RDP verificata!"
+
+      # 8. Mantenimento connessione
+      - name: Maintain Connection
+        run: |
+          set -euo pipefail
+
+          echo
+          echo "======================================"
+          echo "          UBUNTU GNOME RDP"
+          echo "======================================"
+          echo
+          echo "Sistema: Ubuntu 24.04 LTS"
+          echo "Desktop: GNOME Ubuntu"
+          echo "Indirizzo: $TAILSCALE_IP"
+          echo "Porta: 3389"
+          echo "Username: rdp"
+          echo "Password: $RDP_PASSWORD"
+          echo
+          echo "Browser installato:"
+          echo "- Mozilla Firefox"
+          echo
+          echo "======================================"
+
+          while true; do
+
+            echo
+            echo "[$(date)] Ubuntu GNOME RDP attivo"
+
+            echo "--- Stato XRDP ---"
+            sudo systemctl is-active xrdp || true
+
+            echo "--- Processi GNOME ---"
+            pgrep -af 'gnome-session|gnome-shell' || \
+              echo "Sessione GNOME non ancora avviata"
+
+            echo "--- Firefox ---"
+            command -v firefox || true
+
+            echo "--- Ultimi errori sessione ---"
+            sudo grep -v CRITICAL /home/rdp/.xsession-errors 2>/dev/null \
+              | tail -n 30 || true
+
+            echo "--- Stato Tailscale ---"
+            sudo tailscale status || true
+
+            sleep 60
+
+          done
+ "$tsIP" ]; then
             echo "Impossibile ottenere IP Tailscale."
             exit 1
           fi
