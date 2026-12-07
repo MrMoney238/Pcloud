@@ -1,4 +1,5 @@
-name: RDP Ubuntu GNOME
+
+name: RDP Ubuntu GNOME Lightweight
 
 on:
   workflow_dispatch:
@@ -12,22 +13,25 @@ jobs:
 
       # 1. Installazione Ubuntu GNOME e XRDP
       - name: Configure Ubuntu GNOME Desktop
-        timeout-minutes: 30
+        timeout-minutes: 45
+        env:
+          DEBIAN_FRONTEND: noninteractive
+          NEEDRESTART_MODE: l
+          NEEDRESTART_SUSPEND: "1"
         run: |
           set -euo pipefail
 
-          # Impedisce a needrestart di riavviare servizi (rete inclusa)
           sudo mkdir -p /etc/needrestart/conf.d
-          printf '%s\n' "\$nrconf{restart} = 'l';" "\$nrconf{kernelhints} = 0;" \
+
+          printf '%s\n' \
+            "\$nrconf{restart} = 'l';" \
+            "\$nrconf{kernelhints} = 0;" \
             | sudo tee /etc/needrestart/conf.d/99-ci.conf >/dev/null
 
-          # Impedisce ai pacchetti di avviare servizi durante l'installazione
-          printf '#!/bin/sh\nexit 101\n' | sudo tee /usr/sbin/policy-rc.d >/dev/null
-          sudo chmod +x /usr/sbin/policy-rc.d
+          printf '#!/bin/sh\nexit 101\n' \
+            | sudo tee /usr/sbin/policy-rc.d >/dev/null
 
-          export NEEDRESTART_MODE=l
-          export NEEDRESTART_SUSPEND=1
-          export DEBIAN_FRONTEND=noninteractive
+          sudo chmod +x /usr/sbin/policy-rc.d
 
           sudo apt-get update
 
@@ -49,22 +53,24 @@ jobs:
             curl \
             wget \
             gnupg \
-            ca-certificates
+            ca-certificates \
+            python3 \
+            netcat-openbsd
 
-          # Configurazione XRDP
           sudo usermod -aG ssl-cert xrdp
 
-          # XRDP utilizza Xorg: gdm3 non deve partire
+          # GDM non serve per le sessioni XRDP
           sudo systemctl disable gdm3 || true
-          sudo systemctl mask gdm3 || true
 
-          # Da qui i servizi possono tornare ad avviarsi normalmente
+          # Ripristino avvio normale dei servizi
           sudo rm -f /usr/sbin/policy-rc.d
 
-          # Avvio automatico XRDP
-          sudo systemctl enable xrdp
+          sudo systemctl daemon-reload
+          sudo systemctl enable xrdp xrdp-sesman
 
-      # 2. Creazione utente RDP e sessione GNOME
+          echo "Ubuntu GNOME installato."
+
+      # 2. Creazione utente RDP
       - name: Create RDP User and Configure GNOME
         run: |
           set -euo pipefail
@@ -79,10 +85,10 @@ jobs:
           special = "!@#%^&*()-_=+[]{}.,?"
 
           chars = (
-              [secrets.choice(upper) for _ in range(4)] +
-              [secrets.choice(lower) for _ in range(4)] +
-              [secrets.choice(digits) for _ in range(4)] +
-              [secrets.choice(special) for _ in range(4)]
+              [secrets.choice(upper) for _ in range(5)] +
+              [secrets.choice(lower) for _ in range(5)] +
+              [secrets.choice(digits) for _ in range(5)] +
+              [secrets.choice(special) for _ in range(5)]
           )
 
           secrets.SystemRandom().shuffle(chars)
@@ -90,13 +96,15 @@ jobs:
           PY
           )
 
-          sudo useradd -m -s /bin/bash rdp
+          if ! id rdp >/dev/null 2>&1; then
+            sudo useradd -m -s /bin/bash rdp
+          fi
 
           printf 'rdp:%s\n' "$password" | sudo chpasswd
 
           sudo usermod -aG sudo rdp
 
-          # Configurazione sessione Ubuntu GNOME
+          # Configurazione sessione GNOME su Xorg
           sudo tee /home/rdp/.xsession >/dev/null <<'EOF'
           #!/bin/sh
 
@@ -109,20 +117,21 @@ jobs:
 
           export GTK_THEME=Yaru-dark
 
-          # Nessuna GPU: forza il rendering software (llvmpipe)
+          # Rendering software per runner senza GPU
           export LIBGL_ALWAYS_SOFTWARE=1
           export GALLIUM_DRIVER=llvmpipe
 
-          if [ -n "$DBUS_SESSION_BUS_ADDRESS" ]; then
-            exec gnome-session --session=ubuntu
+          # Avvio della sessione DBus e GNOME
+          if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+              exec gnome-session --session=ubuntu
           else
-            exec dbus-run-session -- gnome-session --session=ubuntu
+              exec dbus-run-session -- gnome-session --session=ubuntu
           fi
           EOF
 
           sudo chmod +x /home/rdp/.xsession
 
-          # Tema Ubuntu
+          # Configurazione tema GTK
           sudo install -d -o rdp -g rdp \
             /home/rdp/.config/gtk-3.0
 
@@ -139,20 +148,20 @@ jobs:
 
           sudo chown -R rdp:rdp /home/rdp
 
-          # Salvataggio credenziali
+          # Salvataggio password
           echo "RDP_PASSWORD=$password" >> "$GITHUB_ENV"
 
-      # 3. Installazione Mozilla Firefox DEB
+          echo "Utente RDP creato correttamente."
+
+      # 3. Installazione Firefox ufficiale Mozilla
       - name: Install Mozilla Firefox
-        timeout-minutes: 15
+        timeout-minutes: 20
         env:
           NEEDRESTART_MODE: l
           NEEDRESTART_SUSPEND: "1"
           DEBIAN_FRONTEND: noninteractive
         run: |
           set -euo pipefail
-
-          echo "Configurazione repository ufficiale Mozilla..."
 
           sudo install -d -m 0755 /etc/apt/keyrings
 
@@ -168,7 +177,6 @@ jobs:
           echo "deb [signed-by=/etc/apt/keyrings/packages.mozilla.org.asc] https://packages.mozilla.org/apt mozilla main" \
             | sudo tee /etc/apt/sources.list.d/mozilla.list
 
-          # Priorità repository Mozilla
           sudo tee /etc/apt/preferences.d/mozilla >/dev/null <<'EOF'
           Package: *
           Pin: origin packages.mozilla.org
@@ -179,36 +187,33 @@ jobs:
           Pin-Priority: -1
           EOF
 
-          echo "Aggiornamento repository..."
-
           sudo apt-get update \
             -o Acquire::Retries=3 \
             -o Acquire::http::Timeout=30 \
             -o Acquire::https::Timeout=30
-
-          echo "Installazione Firefox..."
 
           sudo -E apt-get install -y \
             --allow-downgrades \
             firefox \
             firefox-l10n-it
 
-          echo "Verifica Firefox..."
-
           firefox --version
 
-          echo "Firefox installato correttamente!"
+          echo "Firefox installato."
 
-      # 3b. Ottimizzazione prestazioni
-      - name: Optimize performance
+      # 4. Ottimizzazione GNOME
+      - name: Optimize GNOME Performance
         run: |
           set -euo pipefail
 
-          # GNOME: niente animazioni, sfondo tinta unita, niente blocco schermo
+          # Impostazioni globali GNOME
           sudo tee /usr/share/glib-2.0/schemas/99_perf.gschema.override >/dev/null <<'EOF'
           [org.gnome.desktop.interface]
           enable-animations=false
           enable-hot-corners=false
+          gtk-theme='Yaru-dark'
+          icon-theme='Yaru'
+          cursor-theme='Yaru'
 
           [org.gnome.desktop.background]
           picture-options='none'
@@ -222,48 +227,135 @@ jobs:
           [org.gnome.desktop.session]
           idle-delay=uint32 0
 
+          [org.gnome.desktop.wm.preferences]
+          button-layout='appmenu:minimize,maximize,close'
+
           [org.gnome.settings-daemon.plugins.power]
           sleep-inactive-ac-type='nothing'
           idle-dim=false
           EOF
-          sudo glib-compile-schemas /usr/share/glib-2.0/schemas || true
 
-          # XRDP: meno dati da inviare e meno latenza
-          sudo sed -i 's/^max_bpp=.*/max_bpp=16/' /etc/xrdp/xrdp.ini || true
-          grep -q '^tcp_nodelay' /etc/xrdp/xrdp.ini \
-            || sudo sed -i '/^\[Globals\]/a tcp_nodelay=true' /etc/xrdp/xrdp.ini
+          sudo glib-compile-schemas /usr/share/glib-2.0/schemas
 
-          # Servizi in background che consumano CPU senza servire
-          sudo systemctl disable --now snapd.service snapd.socket \
-            unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer \
-            packagekit.service ModemManager.service whoopsie.service apport.service \
+          # Riduzione animazioni ed effetti
+          sudo install -d /etc/dconf/db/local.d
+
+          sudo tee /etc/dconf/db/local.d/00-performance >/dev/null <<'EOF'
+          [org/gnome/desktop/interface]
+          enable-animations=false
+          enable-hot-corners=false
+
+          [org/gnome/desktop/session]
+          idle-delay=uint32 0
+          EOF
+
+          sudo dconf update || true
+
+          # Ottimizzazione XRDP
+          XRDP_CONFIG=/etc/xrdp/xrdp.ini
+
+          set_xrdp_option() {
+            local key="$1"
+            local value="$2"
+
+            if grep -q "^${key}=" "$XRDP_CONFIG"; then
+              sudo sed -i "s|^${key}=.*|${key}=${value}|" "$XRDP_CONFIG"
+            else
+              sudo sed -i "/^\[Globals\]/a ${key}=${value}" "$XRDP_CONFIG"
+            fi
+          }
+
+          set_xrdp_option max_bpp 24
+          set_xrdp_option tcp_nodelay true
+          set_xrdp_option use_fastpath both
+          set_xrdp_option bitmap_cache true
+          set_xrdp_option bitmap_compression true
+          set_xrdp_option bulk_compression true
+
+          # Riduzione servizi non necessari
+          sudo systemctl disable --now \
+            snapd.service \
+            snapd.socket \
+            unattended-upgrades.service \
+            apt-daily.timer \
+            apt-daily-upgrade.timer \
+            packagekit.service \
+            ModemManager.service \
+            whoopsie.service \
+            apport.service \
             2>/dev/null || true
-          sudo systemctl --global mask tracker-miner-fs-3.service \
-            tracker-extract-3.service tracker-miner-fs-control-3.service 2>/dev/null || true
-          sudo rm -f /etc/xdg/autostart/org.gnome.Software.desktop \
+
+          # Disattivazione indicizzazione in background
+          sudo systemctl --global mask \
+            tracker-miner-fs-3.service \
+            tracker-extract-3.service \
+            tracker-miner-fs-control-3.service \
+            2>/dev/null || true
+
+          sudo rm -f \
+            /etc/xdg/autostart/org.gnome.Software.desktop \
             /etc/xdg/autostart/update-notifier.desktop \
             /etc/xdg/autostart/gnome-software-service.desktop
 
-          echo "Ottimizzazioni applicate."
+          echo "Ottimizzazioni GNOME completate."
 
-      # 4. Avvio dei servizi XRDP
+      # 5. Ottimizzazione Firefox
+      - name: Configure Firefox Performance
+        run: |
+          set -euo pipefail
+
+          sudo install -d -m 0755 /etc/firefox/policies
+
+          sudo tee /etc/firefox/policies/policies.json >/dev/null <<'EOF'
+          {
+            "policies": {
+              "Preferences": {
+                "browser.tabs.animate": {
+                  "Value": false,
+                  "Status": "locked"
+                },
+                "toolkit.cosmeticAnimations.enabled": {
+                  "Value": false,
+                  "Status": "locked"
+                },
+                "browser.sessionstore.interval": {
+                  "Value": 60000,
+                  "Status": "locked"
+                }
+              }
+            }
+          }
+          EOF
+
+          echo "Firefox ottimizzato."
+
+      # 6. Avvio e verifica XRDP
       - name: Start and Verify XRDP
         run: |
           set -euo pipefail
 
+          sudo systemctl daemon-reload
+
+          sudo systemctl restart xrdp-sesman
           sudo systemctl restart xrdp
 
-          sleep 3
+          sleep 5
 
           if ! sudo systemctl is-active --quiet xrdp; then
-            echo "Errore durante l'avvio di XRDP."
-            sudo journalctl -u xrdp -n 50 --no-pager
+            echo "Errore avvio XRDP."
+            sudo journalctl -u xrdp -n 60 --no-pager
             exit 1
           fi
 
-          echo "XRDP avviato correttamente!"
+          if ! sudo systemctl is-active --quiet xrdp-sesman; then
+            echo "Errore avvio XRDP Sesman."
+            sudo journalctl -u xrdp-sesman -n 60 --no-pager
+            exit 1
+          fi
 
-      # 5. Installazione Tailscale
+          echo "XRDP funzionante."
+
+      # 7. Installazione Tailscale
       - name: Install Tailscale
         run: |
           set -euo pipefail
@@ -272,20 +364,29 @@ jobs:
 
           sudo systemctl enable --now tailscaled
 
-          echo "Tailscale installato!"
+          echo "Tailscale installato."
 
-      # 6. Connessione Tailscale
+      # 8. Connessione Tailscale
       - name: Establish Tailscale Connection
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
         run: |
           set -euo pipefail
 
-          # Bring up Tailscale with the provided auth key and set a unique hostname
-          sudo tailscale up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$GITHUB_RUN_ID
+          if [ -z "$TAILSCALE_AUTH_KEY" ]; then
+            echo "Errore: TAILSCALE_AUTH_KEY non configurata."
+            exit 1
+          fi
 
-          # Wait for Tailscale to assign an IP
+          sudo tailscale up \
+            --authkey="$TAILSCALE_AUTH_KEY" \
+            --hostname="gh-runner-$GITHUB_RUN_ID" \
+            --accept-dns=false
+
           tsIP=""
 
-          for attempt in $(seq 1 20); do
+          for attempt in $(seq 1 30); do
+
             tsIP=$(sudo tailscale ip -4 2>/dev/null | head -n1 || true)
 
             if [ -n "$tsIP" ]; then
@@ -303,16 +404,18 @@ jobs:
 
           echo "TAILSCALE_IP=$tsIP" >> "$GITHUB_ENV"
 
-      # 7. Verifica connessione RDP
+          echo "IP Tailscale assegnato: $tsIP"
+
+      # 9. Verifica accessibilità RDP
       - name: Verify RDP Accessibility
         run: |
           set -euo pipefail
 
-          echo "Indirizzo Tailscale: $TAILSCALE_IP"
+          echo "Indirizzo: $TAILSCALE_IP"
 
           connected=false
 
-          for attempt in $(seq 1 20); do
+          for attempt in $(seq 1 30); do
 
             if timeout 5 bash -c \
               "</dev/tcp/$TAILSCALE_IP/3389" 2>/dev/null; then
@@ -326,13 +429,78 @@ jobs:
           done
 
           if [ "$connected" != true ]; then
+
             echo "Connessione RDP non disponibile."
 
             sudo systemctl status xrdp --no-pager || true
-            sudo journalctl -u xrdp -n 50 --no-pager || true
+            sudo systemctl status xrdp-sesman --no-pager || true
+
+            sudo journalctl -u xrdp -n 60 --no-pager || true
 
             exit 1
           fi
+
+          echo "Connessione RDP verificata!"
+
+      # 10. Mantenimento connessione
+      - name: Maintain Connection
+        run: |
+          set -euo pipefail
+
+          echo
+          echo "=========================================="
+          echo "       UBUNTU GNOME LIGHTWEIGHT RDP"
+          echo "=========================================="
+          echo
+          echo "Sistema: Ubuntu 24.04 LTS"
+          echo "Desktop: Ubuntu GNOME Lightweight"
+          echo "Indirizzo: $TAILSCALE_IP"
+          echo "Porta: 3389"
+          echo "Username: rdp"
+          echo "Password: $RDP_PASSWORD"
+          echo
+          echo "Browser: Mozilla Firefox"
+          echo "Rendering: Software (llvmpipe)"
+          echo "Connessione: Tailscale + XRDP"
+          echo "Durata massima: 360 minuti"
+          echo
+          echo "=========================================="
+
+          while true; do
+
+            echo
+            echo "[$(date)] Ubuntu GNOME RDP attivo"
+
+            echo "--- Stato XRDP ---"
+            sudo systemctl is-active xrdp || true
+
+            echo "--- Stato XRDP Sesman ---"
+            sudo systemctl is-active xrdp-sesman || true
+
+            echo "--- Processi GNOME ---"
+            pgrep -af 'gnome-session|gnome-shell' || \
+              echo "Sessione GNOME non ancora avviata"
+
+            echo "--- Firefox ---"
+            command -v firefox || true
+
+            echo "--- Utilizzo RAM ---"
+            free -h
+
+            echo "--- Utilizzo CPU ---"
+            uptime
+
+            echo "--- Ultimi errori sessione ---"
+            sudo grep -v CRITICAL /home/rdp/.xsession-errors 2>/dev/null \
+              | tail -n 20 || true
+
+            echo "--- Stato Tailscale ---"
+            sudo tailscale status || true
+
+            sleep 60
+
+          done
+      fi
 
           echo "Connessione RDP verificata!"
 
