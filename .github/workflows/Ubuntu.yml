@@ -225,20 +225,13 @@ jobs:
 
       # 6. Connessione Tailscale
       - name: Establish Tailscale Connection
-        env:
-          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
         run: |
           set -euo pipefail
 
-          if [ -z "$TAILSCALE_AUTH_KEY" ]; then
-            echo "TAILSCALE_AUTH_KEY non configurata."
-            exit 1
-          fi
+          # Bring up Tailscale with the provided auth key and set a unique hostname
+          sudo tailscale up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$GITHUB_RUN_ID
 
-          sudo tailscale up \
-            --authkey="$TAILSCALE_AUTH_KEY" \
-            --hostname="gh-runner-$GITHUB_RUN_ID"
-
+          # Wait for Tailscale to assign an IP
           tsIP=""
 
           for attempt in $(seq 1 20); do
