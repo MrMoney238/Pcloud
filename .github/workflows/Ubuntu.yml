@@ -11,16 +11,13 @@ jobs:
 
     steps:
 
-      # 1. Installazione desktop Ubuntu e XRDP
-      - name: Install Ubuntu GNOME Desktop and XRDP
+      # 1. Installazione Ubuntu GNOME e XRDP
+      - name: Configure Ubuntu GNOME Desktop
+        timeout-minutes: 30
         run: |
           set -euo pipefail
 
           sudo apt-get update
-
-          sudo debconf-set-selections <<EOF
-          gdm3 shared/default-x-display-manager select gdm3
-          EOF
 
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
             ubuntu-desktop-minimal \
@@ -45,39 +42,14 @@ jobs:
           # Configurazione XRDP
           sudo usermod -aG ssl-cert xrdp
 
-          # Sessione Ubuntu GNOME per XRDP
-          sudo tee /usr/local/bin/ubuntu-session >/dev/null <<'EOF'
-          #!/bin/sh
+          # XRDP utilizza Xorg
+          sudo systemctl disable gdm3 || true
 
-          export GNOME_SHELL_SESSION_MODE=ubuntu
-          export DESKTOP_SESSION=ubuntu-xorg
-          export XDG_SESSION_DESKTOP=ubuntu-xorg
-          export XDG_CURRENT_DESKTOP=ubuntu:GNOME
-          export XDG_CONFIG_DIRS=/etc/xdg/xdg-ubuntu-xorg:/etc/xdg
-
-          exec /usr/bin/gnome-session --session=ubuntu
-          EOF
-
-          sudo chmod +x /usr/local/bin/ubuntu-session
-
-          # Imposta GNOME come gestore predefinito delle sessioni X
-          sudo update-alternatives --install \
-            /usr/bin/x-session-manager \
-            x-session-manager \
-            /usr/local/bin/ubuntu-session \
-            60
-
-          # XRDP utilizza Xorg, non Wayland
-          sudo systemctl disable --now gdm3 || true
-
+          # Avvio automatico XRDP
           sudo systemctl enable xrdp
-          sudo systemctl restart xrdp
 
-          # Controllo del servizio
-          sudo systemctl is-active --quiet xrdp
-
-      # 2. Creazione utente RDP
-      - name: Create RDP User with Secure Password
+      # 2. Creazione utente RDP e sessione GNOME
+      - name: Create RDP User and Configure GNOME
         run: |
           set -euo pipefail
 
@@ -103,10 +75,30 @@ jobs:
           )
 
           sudo useradd -m -s /bin/bash rdp
+
           printf 'rdp:%s\n' "$password" | sudo chpasswd
+
           sudo usermod -aG sudo rdp
 
-          # Configurazione cartelle utente
+          # Configurazione sessione Ubuntu GNOME
+          sudo tee /home/rdp/.xsession >/dev/null <<'EOF'
+          #!/bin/sh
+
+          export XDG_SESSION_TYPE=x11
+          export GDK_BACKEND=x11
+          export GNOME_SHELL_SESSION_MODE=ubuntu
+          export DESKTOP_SESSION=ubuntu
+          export XDG_SESSION_DESKTOP=ubuntu
+          export XDG_CURRENT_DESKTOP=ubuntu:GNOME
+
+          export GTK_THEME=Yaru-dark
+
+          exec dbus-run-session -- gnome-session --session=ubuntu
+          EOF
+
+          sudo chmod +x /home/rdp/.xsession
+
+          # Tema Ubuntu
           sudo install -d -o rdp -g rdp \
             /home/rdp/.config/gtk-3.0
 
@@ -119,80 +111,84 @@ jobs:
           gtk-cursor-theme-size=24
           EOF
 
-          sudo chown -R rdp:rdp /home/rdp/.config
-
-          # File di diagnostica
           sudo touch /home/rdp/.xsession-errors
-          sudo chown rdp:rdp /home/rdp/.xsession-errors
 
-          # Salva la password per il passaggio finale
+          sudo chown -R rdp:rdp /home/rdp
+
+          # Salvataggio credenziali
           echo "RDP_PASSWORD=$password" >> "$GITHUB_ENV"
 
-      # 3. Installazione Firefox, Chrome ed Edge
-      - name: Install Official Browsers
+      # 3. Installazione Mozilla Firefox DEB
+      - name: Install Mozilla Firefox
+        timeout-minutes: 15
         run: |
           set -euo pipefail
 
+          echo "Configurazione repository ufficiale Mozilla..."
+
           sudo install -d -m 0755 /etc/apt/keyrings
 
-          # Mozilla Firefox - repository ufficiale DEB
-          wget -qO- https://packages.mozilla.org/apt/repo-signing-key.gpg \
-            | sudo tee /etc/apt/keyrings/packages.mozilla.org.asc >/dev/null
+          curl -fL --retry 3 \
+            --connect-timeout 20 \
+            --max-time 120 \
+            https://packages.mozilla.org/apt/repo-signing-key.gpg \
+            -o /tmp/mozilla-key.asc
+
+          sudo install -m 0644 /tmp/mozilla-key.asc \
+            /etc/apt/keyrings/packages.mozilla.org.asc
 
           echo "deb [signed-by=/etc/apt/keyrings/packages.mozilla.org.asc] https://packages.mozilla.org/apt mozilla main" \
-            | sudo tee /etc/apt/sources.list.d/mozilla.list >/dev/null
+            | sudo tee /etc/apt/sources.list.d/mozilla.list
 
+          # Priorità repository Mozilla
           sudo tee /etc/apt/preferences.d/mozilla >/dev/null <<'EOF'
           Package: *
           Pin: origin packages.mozilla.org
           Pin-Priority: 1000
 
-          Package: firefox
+          Package: firefox*
           Pin: release o=Ubuntu
           Pin-Priority: -1
           EOF
 
-          # Google Chrome - repository ufficiale
-          wget -qO- https://dl.google.com/linux/linux_signing_key.pub \
-            | sudo gpg --dearmor --yes -o /etc/apt/keyrings/google-chrome.gpg
+          echo "Aggiornamento repository..."
 
-          echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" \
-            | sudo tee /etc/apt/sources.list.d/google-chrome.list >/dev/null
+          sudo apt-get update \
+            -o Acquire::Retries=3 \
+            -o Acquire::http::Timeout=30 \
+            -o Acquire::https::Timeout=30
 
-          # Microsoft Edge - repository ufficiale
-          wget -qO- https://packages.microsoft.com/keys/microsoft.asc \
-            | sudo gpg --dearmor --yes -o /etc/apt/keyrings/microsoft-edge.gpg
+          echo "Installazione Firefox..."
 
-          echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/microsoft-edge.gpg] https://packages.microsoft.com/repos/edge stable main" \
-            | sudo tee /etc/apt/sources.list.d/microsoft-edge.list >/dev/null
-
-          # Aggiornamento repository
-          sudo apt-get update
-
-          # Installazione browser
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            --allow-downgrades \
             firefox \
-            firefox-l10n-it \
-            google-chrome-stable \
-            microsoft-edge-stable
+            firefox-l10n-it
 
-          # Controllo installazione
+          echo "Verifica Firefox..."
+
           firefox --version
-          google-chrome --version
-          microsoft-edge --version
 
-          # Ottimizzazioni per sessione RDP
-          for f in \
-            /usr/share/applications/google-chrome.desktop \
-            /usr/share/applications/microsoft-edge.desktop
-          do
-            if [ -f "$f" ]; then
-              sudo sed -i -E \
-                's|^Exec=([^ ]+)|Exec=\1 --disable-gpu --disable-dev-shm-usage|' "$f"
-            fi
-          done
+          echo "Firefox installato correttamente!"
 
-      # 4. Installazione Tailscale
+      # 4. Avvio dei servizi XRDP
+      - name: Start and Verify XRDP
+        run: |
+          set -euo pipefail
+
+          sudo systemctl restart xrdp
+
+          sleep 3
+
+          if ! sudo systemctl is-active --quiet xrdp; then
+            echo "Errore durante l'avvio di XRDP."
+            sudo journalctl -u xrdp -n 50 --no-pager
+            exit 1
+          fi
+
+          echo "XRDP avviato correttamente!"
+
+      # 5. Installazione Tailscale
       - name: Install Tailscale
         run: |
           set -euo pipefail
@@ -201,7 +197,9 @@ jobs:
 
           sudo systemctl enable --now tailscaled
 
-      # 5. Connessione Tailscale
+          echo "Tailscale installato!"
+
+      # 6. Connessione Tailscale
       - name: Establish Tailscale Connection
         env:
           TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
@@ -226,54 +224,55 @@ jobs:
               break
             fi
 
+            echo "Attesa assegnazione IP Tailscale..."
             sleep 5
           done
 
           if [ -z "$tsIP" ]; then
-            echo "Impossibile ottenere l'indirizzo Tailscale."
+            echo "Impossibile ottenere IP Tailscale."
             exit 1
           fi
 
           echo "TAILSCALE_IP=$tsIP" >> "$GITHUB_ENV"
 
-      # 6. Verifica XRDP
+      # 7. Verifica connessione RDP
       - name: Verify RDP Accessibility
         run: |
           set -euo pipefail
 
-          echo "Tailscale IP: $TAILSCALE_IP"
-
-          sudo systemctl restart xrdp
-
-          if ! sudo systemctl is-active --quiet xrdp; then
-            echo "XRDP non risulta attivo."
-            sudo journalctl -u xrdp -n 50 --no-pager
-            exit 1
-          fi
+          echo "Indirizzo Tailscale: $TAILSCALE_IP"
 
           connected=false
 
           for attempt in $(seq 1 20); do
+
             if timeout 5 bash -c \
               "</dev/tcp/$TAILSCALE_IP/3389" 2>/dev/null; then
+
               connected=true
               break
             fi
 
+            echo "Attesa disponibilità porta RDP..."
             sleep 3
           done
 
           if [ "$connected" != true ]; then
-            echo "Connessione TCP alla porta 3389 fallita."
-            sudo journalctl -u xrdp -n 50 --no-pager
+            echo "Connessione RDP non disponibile."
+
+            sudo systemctl status xrdp --no-pager || true
+            sudo journalctl -u xrdp -n 50 --no-pager || true
+
             exit 1
           fi
 
           echo "Connessione RDP verificata!"
 
-      # 7. Mantenimento sessione
+      # 8. Mantenimento connessione
       - name: Maintain Connection
         run: |
+          set -euo pipefail
+
           echo
           echo "======================================"
           echo "          UBUNTU GNOME RDP"
@@ -286,14 +285,13 @@ jobs:
           echo "Username: rdp"
           echo "Password: $RDP_PASSWORD"
           echo
-          echo "Browser installati:"
+          echo "Browser installato:"
           echo "- Mozilla Firefox"
-          echo "- Google Chrome"
-          echo "- Microsoft Edge"
           echo
           echo "======================================"
 
           while true; do
+
             echo
             echo "[$(date)] Ubuntu GNOME RDP attivo"
 
@@ -304,8 +302,16 @@ jobs:
             pgrep -af 'gnome-session|gnome-shell' || \
               echo "Sessione GNOME non ancora avviata"
 
+            echo "--- Firefox ---"
+            command -v firefox || true
+
             echo "--- Ultimi errori sessione ---"
-            sudo tail -n 20 /home/rdp/.xsession-errors 2>/dev/null || true
+            sudo tail -n 20 \
+              /home/rdp/.xsession-errors 2>/dev/null || true
+
+            echo "--- Stato Tailscale ---"
+            sudo tailscale status || true
 
             sleep 60
+
           done
