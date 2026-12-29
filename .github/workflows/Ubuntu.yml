@@ -235,10 +235,9 @@ jobs:
           EOF
           sudo glib-compile-schemas /usr/share/glib-2.0/schemas || true
 
-          # XRDP: meno dati da inviare e meno latenza
+          # XRDP: compressione, cache bitmap e fast path riducono latenza e traffico
           sudo sed -i 's/^max_bpp=.*/max_bpp=16/' /etc/xrdp/xrdp.ini || true
-          grep -q '^tcp_nodelay' /etc/xrdp/xrdp.ini \
-            || sudo sed -i '/^\[Globals\]/a tcp_nodelay=true' /etc/xrdp/xrdp.ini
+          sudo sed -i '/^\[Globals\]/a use_fastpath=both\nbitmap_cache=true\nbitmap_compression=true\nbulk_compression=true\ntcp_nodelay=true' /etc/xrdp/xrdp.ini
 
           # Servizi in background che consumano CPU senza servire
           sudo systemctl disable --now snapd.service snapd.socket \

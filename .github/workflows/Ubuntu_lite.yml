@@ -50,6 +50,12 @@ jobs:
             sudo sed -i "s|^wallpaper=.*|wallpaper=$WP|; s|^wallpaper_mode=.*|wallpaper_mode=crop|" /etc/xdg/pcmanfm/LXDE/desktop-items-0.conf || true
           fi
 
+      - name: Optimize XRDP responsiveness
+        run: |
+          sudo sed -i 's/^max_bpp=.*/max_bpp=16/' /etc/xrdp/xrdp.ini
+          sudo sed -i '/^\[Globals\]/a use_fastpath=both\nbitmap_cache=true\nbitmap_compression=true\nbulk_compression=true\ntcp_nodelay=true' /etc/xrdp/xrdp.ini
+          sudo systemctl restart xrdp
+
       - name: Install browsers (Firefox deb, Chrome, Edge)
         run: |
           # Firefox: versione deb da PPA Mozilla (lo snap non funziona su xrdp)

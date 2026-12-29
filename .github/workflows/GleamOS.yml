@@ -1,0 +1,184 @@
+name: GleamOS Live Desktop
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gleamos-vnc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Install QEMU and UEFI firmware
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            ovmf qemu-system-x86
+
+      - name: Download and verify latest GleamOS ISO
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          release_json=$(mktemp)
+          trap 'rm -f "$release_json"' EXIT
+
+          curl --fail --location --silent --show-error \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/Spidermonkey1234/gleam-os/releases/latest \
+            --output "$release_json"
+
+          release_assets=$(python3 - "$release_json" <<'PY'
+          import json
+          import re
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as release_file:
+              release = json.load(release_file)
+
+          assets = {asset["name"]: asset["browser_download_url"]
+                    for asset in release.get("assets", [])}
+          iso_name = next(
+              (name for name in assets
+               if re.fullmatch(r"gleam-os-[A-Za-z0-9._-]+-amd64\.iso", name)),
+              None,
+          )
+          if iso_name is None:
+              raise SystemExit("Latest GleamOS release has no amd64 ISO asset")
+
+          checksum_name = iso_name + ".sha256"
+          if checksum_name not in assets:
+              raise SystemExit(f"Missing checksum asset: {checksum_name}")
+
+          url_pattern = re.compile(
+              r"https://github\.com/Spidermonkey1234/gleam-os/"
+              r"releases/download/[A-Za-z0-9._-]+/"
+              r"gleam-os-[A-Za-z0-9._-]+-amd64\.iso(?:\.sha256)?"
+          )
+          for name in (iso_name, checksum_name):
+              if not url_pattern.fullmatch(assets[name]):
+                  raise SystemExit(f"Unexpected release asset URL for {name}")
+
+          print(assets[iso_name])
+          print(assets[checksum_name])
+          PY
+          )
+          mapfile -t release_urls <<< "$release_assets"
+          if [ "${#release_urls[@]}" -ne 2 ]; then
+            echo "Could not read the latest GleamOS release asset URLs."
+            exit 1
+          fi
+          iso_url="${release_urls[0]}"
+          checksum_url="${release_urls[1]}"
+
+          curl --fail --location --retry 3 --silent --show-error \
+            "$iso_url" --output "$RUNNER_TEMP/gleamos.iso"
+          curl --fail --location --retry 3 --silent --show-error \
+            "$checksum_url" --output "$RUNNER_TEMP/gleamos.iso.sha256"
+          checksum=$(awk 'NR == 1 {print $1}' "$RUNNER_TEMP/gleamos.iso.sha256")
+          if [[ ! "$checksum" =~ ^[[:xdigit:]]{64}$ ]]; then
+            echo "GleamOS release checksum has an invalid format."
+            exit 1
+          fi
+          printf '%s  %s\n' "$checksum" "$RUNNER_TEMP/gleamos.iso" \
+            | sha256sum --check
+
+      - name: Install Tailscale
+        run: |
+          set -euo pipefail
+          curl -fsSL https://tailscale.com/install.sh | sh
+          sudo systemctl enable --now tailscaled
+
+      - name: Connect runner to Tailscale
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          set -euo pipefail
+          sudo tailscale up \
+            --authkey="$TAILSCALE_AUTH_KEY" \
+            --hostname="gh-gleamos-$GITHUB_RUN_ID"
+
+          ts_ip=""
+          for attempt in $(seq 1 20); do
+            ts_ip=$(sudo tailscale ip -4 2>/dev/null | head -n1 || true)
+            if [ -n "$ts_ip" ]; then
+              break
+            fi
+            echo "Waiting for a Tailscale IP..."
+            sleep 5
+          done
+
+          if [ -z "$ts_ip" ]; then
+            echo "Could not obtain a Tailscale IP."
+            exit 1
+          fi
+          echo "TAILSCALE_IP=$ts_ip" >> "$GITHUB_ENV"
+
+      - name: Boot GleamOS and maintain the live session
+        run: |
+          set -euo pipefail
+
+          ovmf_code=/usr/share/OVMF/OVMF_CODE_4M.fd
+          ovmf_vars=/usr/share/OVMF/OVMF_VARS_4M.fd
+          if [ ! -r "$ovmf_code" ] || [ ! -r "$ovmf_vars" ]; then
+            echo "Expected OVMF firmware files were not installed."
+            exit 1
+          fi
+          cp "$ovmf_vars" "$RUNNER_TEMP/OVMF_VARS.fd"
+
+          qemu-system-x86_64 \
+            -name GleamOS \
+            -machine pc,accel=tcg \
+            -cpu max \
+            -smp 2 \
+            -m 4096 \
+            -drive "if=pflash,format=raw,readonly=on,file=$ovmf_code" \
+            -drive "if=pflash,format=raw,file=$RUNNER_TEMP/OVMF_VARS.fd" \
+            -cdrom "$RUNNER_TEMP/gleamos.iso" \
+            -boot order=d \
+            -device virtio-vga \
+            -netdev user,id=net0 \
+            -device virtio-net-pci,netdev=net0 \
+            -display none \
+            -vnc "$TAILSCALE_IP:0" \
+            >"$RUNNER_TEMP/gleamos-qemu.log" 2>&1 &
+          qemu_pid=$!
+          trap 'kill "$qemu_pid" 2>/dev/null || true' EXIT
+
+          vnc_ready=false
+          for attempt in $(seq 1 30); do
+            if timeout 5 bash -c "</dev/tcp/$TAILSCALE_IP/5900" 2>/dev/null; then
+              vnc_ready=true
+              break
+            fi
+            if ! kill -0 "$qemu_pid" 2>/dev/null; then
+              cat "$RUNNER_TEMP/gleamos-qemu.log"
+              echo "QEMU exited before the VNC desktop became available."
+              exit 1
+            fi
+            sleep 2
+          done
+
+          if [ "$vnc_ready" != true ]; then
+            cat "$RUNNER_TEMP/gleamos-qemu.log"
+            echo "VNC did not become available on the Tailscale interface."
+            exit 1
+          fi
+
+          echo "GleamOS live desktop available via VNC at $TAILSCALE_IP:5900"
+          echo "The session is temporary and will end when this workflow stops."
+
+          while kill -0 "$qemu_pid" 2>/dev/null; do
+            echo "[$(date)] GleamOS live desktop is running"
+            sleep 60
+          done
+
+          cat "$RUNNER_TEMP/gleamos-qemu.log"
+          echo "QEMU stopped unexpectedly."
+          exit 1
