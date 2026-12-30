@@ -29,6 +29,12 @@ jobs:
           sudo -E apt-get install -y --no-install-recommends \
             ovmf qemu-system-x86 xrdp
           sudo rm -f /usr/sbin/policy-rc.d
+          # Allow the runner user to use KVM when the host supports it:
+          # hardware acceleration makes the GleamOS desktop boot far faster
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules || true
+          sudo udevadm trigger --name-match=kvm || true
           echo "Packages installed."
 
           # XRDP is the RDP front-end (port 3389, for Windows App) and
@@ -203,18 +209,27 @@ jobs:
           fi
           cp "$ovmf_vars" "$RUNNER_TEMP/OVMF_VARS.fd"
 
+          if [ -w /dev/kvm ]; then
+            accel=kvm
+            cpu=host
+          else
+            accel=tcg
+            cpu=max
+          fi
+          echo "QEMU acceleration: $accel"
+
           # Boot GleamOS in the background: it stays up for the next step
           nohup qemu-system-x86_64 \
             -name GleamOS \
-            -machine pc,accel=tcg \
-            -cpu max \
-            -smp 2 \
-            -m 4096 \
+            -machine "pc,accel=$accel" \
+            -cpu "$cpu" \
+            -smp 4 \
+            -m 6144 \
             -drive "if=pflash,format=raw,readonly=on,file=$ovmf_code" \
             -drive "if=pflash,format=raw,file=$RUNNER_TEMP/OVMF_VARS.fd" \
             -cdrom "$RUNNER_TEMP/gleamos.iso" \
             -boot order=d \
-            -device virtio-vga \
+            -device virtio-vga,xres=1280,yres=800 \
             -netdev user,id=net0 \
             -device virtio-net-pci,netdev=net0 \
             -display none \
