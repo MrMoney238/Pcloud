@@ -8,16 +8,41 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
-      - name: Configure Core GleamOS Settings
+      - name: Configure Core RDP Settings
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
-          # Install QEMU and UEFI firmware
+          # Install QEMU, UEFI firmware and XRDP
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            ovmf qemu-system-x86
+            ovmf qemu-system-x86 xrdp
+
+          # XRDP is the RDP front-end (port 3389, for Windows App) and
+          # proxies the GleamOS VNC console running locally on port 5900
+          sudo usermod -aG ssl-cert xrdp
+          sudo python3 <<'PY'
+          import re
+
+          path = "/etc/xrdp/xrdp.ini"
+          with open(path, encoding="utf-8") as ini_file:
+              ini = ini_file.read()
+          ini = re.sub(r"(?m)^autorun=.*$", "autorun=GleamOS", ini, count=1)
+          ini = ini.split("[Xorg]")[0].rstrip() + """
+
+          [GleamOS]
+          name=GleamOS
+          lib=libvnc.so
+          ip=127.0.0.1
+          port=5900
+          username=na
+          password=ask
+          """
+          with open(path, "w", encoding="utf-8") as ini_file:
+              ini_file.write(ini)
+          PY
+          sudo systemctl enable --now xrdp
 
           # Download and verify latest GleamOS ISO
           release_json=$(mktemp)
@@ -84,11 +109,12 @@ jobs:
           printf '%s  %s\n' "$checksum" "$RUNNER_TEMP/gleamos.iso" \
             | sha256sum --check
 
-      - name: Create VNC Access with Secure Password
+      - name: Create RDP Access with Secure Password
         run: |
           set -euo pipefail
 
-          # VNC authentication uses at most 8 characters
+          # The GleamOS console uses VNC authentication (at most 8 characters);
+          # the same password is asked by the RDP login in Windows App
           password=$(python3 <<'PY'
           import secrets
           import string
@@ -105,14 +131,14 @@ jobs:
           )
 
           # QEMU reads the password from this file: no trailing newline
-          printf '%s' "$password" > "$RUNNER_TEMP/vnc-password.txt"
-          chmod 600 "$RUNNER_TEMP/vnc-password.txt"
+          printf '%s' "$password" > "$RUNNER_TEMP/rdp-password.txt"
+          chmod 600 "$RUNNER_TEMP/rdp-password.txt"
 
-          echo "VNC_PASSWORD=$password" >> "$GITHUB_ENV"
-          echo "VNC_CREDS=Password: $password" >> "$GITHUB_ENV"
+          echo "RDP_PASSWORD=$password" >> "$GITHUB_ENV"
+          echo "RDP_CREDS=User: GleamOS | Password: $password" >> "$GITHUB_ENV"
 
-          if [ ! -s "$RUNNER_TEMP/vnc-password.txt" ]; then
-            echo "VNC password creation failed."
+          if [ ! -s "$RUNNER_TEMP/rdp-password.txt" ]; then
+            echo "RDP password creation failed."
             exit 1
           fi
 
@@ -150,7 +176,7 @@ jobs:
           fi
           echo "TAILSCALE_IP=$ts_ip" >> "$GITHUB_ENV"
 
-      - name: Start GleamOS and Verify VNC Accessibility
+      - name: Start GleamOS and Verify RDP Accessibility
         run: |
           set -euo pipefail
 
@@ -177,23 +203,22 @@ jobs:
             -netdev user,id=net0 \
             -device virtio-net-pci,netdev=net0 \
             -display none \
-            -object "secret,id=vncsec0,file=$RUNNER_TEMP/vnc-password.txt" \
-            -vnc "$TAILSCALE_IP:0,password-secret=vncsec0" \
+            -object "secret,id=vncsec0,file=$RUNNER_TEMP/rdp-password.txt" \
+            -vnc "127.0.0.1:0,password-secret=vncsec0" \
             >"$RUNNER_TEMP/gleamos-qemu.log" 2>&1 </dev/null &
           echo $! > "$RUNNER_TEMP/gleamos-qemu.pid"
           qemu_pid=$(cat "$RUNNER_TEMP/gleamos-qemu.pid")
 
-          # Test connectivity against the Tailscale IP on VNC port 5900
-          echo "Tailscale IP: $TAILSCALE_IP"
+          # Wait for the GleamOS console, then test RDP on the Tailscale IP
           vnc_ready=false
           for attempt in $(seq 1 30); do
-            if timeout 5 bash -c "</dev/tcp/$TAILSCALE_IP/5900" 2>/dev/null; then
+            if timeout 5 bash -c "</dev/tcp/127.0.0.1/5900" 2>/dev/null; then
               vnc_ready=true
               break
             fi
             if ! kill -0 "$qemu_pid" 2>/dev/null; then
               cat "$RUNNER_TEMP/gleamos-qemu.log"
-              echo "QEMU exited before the VNC desktop became available."
+              echo "QEMU exited before the GleamOS desktop became available."
               exit 1
             fi
             sleep 2
@@ -201,11 +226,19 @@ jobs:
 
           if [ "$vnc_ready" != true ]; then
             cat "$RUNNER_TEMP/gleamos-qemu.log"
-            echo "TCP connection to VNC port 5900 failed."
+            echo "GleamOS console did not become available on port 5900."
             exit 1
           fi
 
-          echo "TCP connectivity successful!"
+          echo "Tailscale IP: $TAILSCALE_IP"
+          if timeout 5 bash -c "</dev/tcp/$TAILSCALE_IP/3389" 2>/dev/null; then
+            echo "TCP connectivity successful!"
+          else
+            echo "TCP connection to RDP port 3389 failed."
+            sudo systemctl status xrdp --no-pager || true
+            sudo journalctl -u xrdp -n 50 --no-pager || true
+            exit 1
+          fi
 
       - name: Maintain Connection
         run: |
@@ -214,10 +247,11 @@ jobs:
           qemu_pid=$(cat "$RUNNER_TEMP/gleamos-qemu.pid")
 
           echo ""
-          echo "=== VNC ACCESS ==="
-          echo "Address: $TAILSCALE_IP:5900"
-          echo "$VNC_CREDS"
+          echo "=== RDP ACCESS ==="
+          echo "Address: $TAILSCALE_IP"
+          echo "$RDP_CREDS"
           echo "=================="
+          echo "Connect with Windows App (RDP)."
           echo "The session is temporary and will end when this workflow stops."
 
           # Keep runner active until manually cancelled or QEMU stops
