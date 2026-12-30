@@ -9,15 +9,27 @@ jobs:
     timeout-minutes: 360
     steps:
       - name: Configure Core RDP Settings
+        timeout-minutes: 20
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
           # Install QEMU, UEFI firmware and XRDP
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+          echo "Installing packages..."
+          export DEBIAN_FRONTEND=noninteractive
+          export NEEDRESTART_MODE=l
+          export NEEDRESTART_SUSPEND=1
+          printf '#!/bin/sh\nexit 101\n' | sudo tee /usr/sbin/policy-rc.d >/dev/null
+          sudo chmod +x /usr/sbin/policy-rc.d
+          sudo apt-get update \
+            -o Acquire::Retries=3 \
+            -o Acquire::http::Timeout=30 \
+            -o Acquire::https::Timeout=30
+          sudo -E apt-get install -y --no-install-recommends \
             ovmf qemu-system-x86 xrdp
+          sudo rm -f /usr/sbin/policy-rc.d
+          echo "Packages installed."
 
           # XRDP is the RDP front-end (port 3389, for Windows App) and
           # proxies the GleamOS VNC console running locally on port 5900
@@ -97,8 +109,11 @@ jobs:
           iso_url="${release_urls[0]}"
           checksum_url="${release_urls[1]}"
 
-          curl --fail --location --retry 3 --silent --show-error \
+          echo "Downloading GleamOS ISO..."
+          curl --fail --location --retry 3 --connect-timeout 20 \
+            --max-time 600 --show-error \
             "$iso_url" --output "$RUNNER_TEMP/gleamos.iso"
+          echo "ISO downloaded."
           curl --fail --location --retry 3 --silent --show-error \
             "$checksum_url" --output "$RUNNER_TEMP/gleamos.iso.sha256"
           checksum=$(awk 'NR == 1 {print $1}' "$RUNNER_TEMP/gleamos.iso.sha256")
